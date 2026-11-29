@@ -161,72 +161,91 @@ function ldImageUrl(v: any): string {
 }
 
 // ---------------------------------------------------------
-// COLOR RULE (one formula for Website, Facebook profile, Facebook cover and Instagram)
-// An image with MORE than MAX_LOGO_COLORS distinct colors is a photo, not a logo -> skip it.
+// LOGO IMAGE PIPELINE
+//   normalize -> REMOVE BACKGROUND -> count colors (max 5) -> trim -> square / landscape canvas
+// Same pipeline for Website, Facebook profile, Facebook cover and Instagram.
 // ---------------------------------------------------------
-const MAX_LOGO_COLORS = 5;        // 6+ distinct colors => skip
-const MIN_COLOR_SHARE = 0.02;     // a color only counts if it covers >= 2% of the visible pixels (ignores anti-aliasing / JPEG noise)
-const COLOR_MERGE_DISTANCE = 60;  // two shades closer than this (RGB distance) are treated as the SAME color
 
-// Counts the distinct colors of an image. Transparent pixels are ignored,
-// so a logo whose background was already removed is only measured on the logo itself.
+// ---- color rule: MORE than MAX_LOGO_COLORS distinct colors = photo, not a logo -> skip ----
+const MAX_LOGO_COLORS = 5;
+const MIN_COLOR_SHARE = 0.02;     // a color only counts if it covers >= 2% of the visible pixels
+const COLOR_MERGE_DISTANCE = 60;  // two shades closer than this (RGB distance) are the SAME color
+
+// ---- background removal ----
+const BG_BORDER_MATCH = 0.8;      // >= 80% of the image border must be one color to call it a solid background
+const BG_MATCH_DIST = 40;         // RGB distance for "this pixel is background"
+const BG_ALPHA_FLOOR = 0.1;       // below 10% ink the pixel is haze / watermark / JPEG noise -> fully transparent
+const BG_SOLID_ALPHA = 0.92;      // above 92% ink the pixel is solid ink -> fully opaque
+const BG_FIT_TOLERANCE = 28;      // how far a pixel may sit from the "background -> ink" line and still be an anti-aliased edge
+
+// ---- output shape (never portrait / "mobile" shaped) ----
+const OUTPUT_MAX_SIDE = 1000;     // longest side in px
+const OUTPUT_PADDING = 0.06;      // empty space around the logo (6% of its longest side)
+const OUTPUT_MAX_RATIO = 3;       // width:height is between 1:1 (square) and 3:1 (wide). Set to 1 to force a perfect square.
+
+type ColorCluster = { r: number; g: number; b: number; n: number };
+
+// Groups the visible pixels of an RGBA buffer into distinct colors (most common first)
+function clusterColors(data: Buffer): { clusters: ColorCluster[]; visible: number } {
+  // Step 1: coarse buckets (16 levels per channel)
+  const buckets = new Map<number, { n: number; r: number; g: number; b: number }>();
+  let visible = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] < 128) continue;
+    visible++;
+    const key = ((data[i] >> 4) << 8) | ((data[i + 1] >> 4) << 4) | (data[i + 2] >> 4);
+    const bucket = buckets.get(key);
+    if (bucket) {
+      bucket.n++;
+      bucket.r += data[i];
+      bucket.g += data[i + 1];
+      bucket.b += data[i + 2];
+    } else {
+      buckets.set(key, { n: 1, r: data[i], g: data[i + 1], b: data[i + 2] });
+    }
+  }
+
+  // Step 2: merge buckets whose colors are close (soft edges / gradients are not "many colors")
+  const list = Array.from(buckets.values())
+    .map((x) => ({ n: x.n, r: x.r / x.n, g: x.g / x.n, b: x.b / x.n }))
+    .sort((a, b) => b.n - a.n);
+
+  const clusters: ColorCluster[] = [];
+  const maxD2 = COLOR_MERGE_DISTANCE * COLOR_MERGE_DISTANCE;
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    let nearest = -1;
+    let nearestD2 = Number.POSITIVE_INFINITY;
+    for (let j = 0; j < clusters.length; j++) {
+      const dr = clusters[j].r - item.r;
+      const dg = clusters[j].g - item.g;
+      const db = clusters[j].b - item.b;
+      const d2 = dr * dr + dg * dg + db * db;
+      if (d2 < nearestD2) {
+        nearestD2 = d2;
+        nearest = j;
+      }
+    }
+    if (nearest >= 0 && nearestD2 <= maxD2) {
+      clusters[nearest].n += item.n;
+    } else {
+      clusters.push({ r: item.r, g: item.g, b: item.b, n: item.n });
+    }
+  }
+  clusters.sort((a, b) => b.n - a.n);
+  return { clusters, visible };
+}
+
+// Number of distinct colors. Transparent pixels are ignored, so run it AFTER the background was removed.
 async function countDistinctColors(buffer: Buffer): Promise<number> {
   try {
-    // Small + "nearest" kernel = fast, and the resize does not invent blended colors
-    const { data } = await sharp(buffer)
+    const data = await sharp(buffer)
       .resize({ width: 160, height: 160, fit: 'inside', kernel: 'nearest', withoutEnlargement: true })
       .ensureAlpha()
       .raw()
-      .toBuffer({ resolveWithObject: true });
-
-    // Step 1: group pixels into coarse buckets (16 levels per channel)
-    const buckets = new Map<number, { n: number; r: number; g: number; b: number }>();
-    let visible = 0;
-    for (let i = 0; i < data.length; i += 4) {
-      if (data[i + 3] < 128) continue;
-      visible++;
-      const key = ((data[i] >> 4) << 8) | ((data[i + 1] >> 4) << 4) | (data[i + 2] >> 4);
-      const bucket = buckets.get(key);
-      if (bucket) {
-        bucket.n++;
-        bucket.r += data[i];
-        bucket.g += data[i + 1];
-        bucket.b += data[i + 2];
-      } else {
-        buckets.set(key, { n: 1, r: data[i], g: data[i + 1], b: data[i + 2] });
-      }
-    }
+      .toBuffer();
+    const { clusters, visible } = clusterColors(data);
     if (visible === 0) return Number.POSITIVE_INFINITY; // nothing visible = not a usable logo
-
-    // Step 2: merge buckets whose average colors are close (so a gradient / soft edge is not counted as many colors)
-    const list = Array.from(buckets.values())
-      .map((x) => ({ n: x.n, r: x.r / x.n, g: x.g / x.n, b: x.b / x.n }))
-      .sort((a, b) => b.n - a.n);
-
-    const clusters: { r: number; g: number; b: number; n: number }[] = [];
-    const maxD2 = COLOR_MERGE_DISTANCE * COLOR_MERGE_DISTANCE;
-    for (let i = 0; i < list.length; i++) {
-      const item = list[i];
-      let nearest = -1;
-      let nearestD2 = Number.POSITIVE_INFINITY;
-      for (let j = 0; j < clusters.length; j++) {
-        const dr = clusters[j].r - item.r;
-        const dg = clusters[j].g - item.g;
-        const db = clusters[j].b - item.b;
-        const d2 = dr * dr + dg * dg + db * db;
-        if (d2 < nearestD2) {
-          nearestD2 = d2;
-          nearest = j;
-        }
-      }
-      if (nearest >= 0 && nearestD2 <= maxD2) {
-        clusters[nearest].n += item.n;
-      } else {
-        clusters.push({ r: item.r, g: item.g, b: item.b, n: item.n });
-      }
-    }
-
-    // Step 3: only colors that cover a real part of the image count
     return clusters.filter((c) => c.n / visible >= MIN_COLOR_SHARE).length;
   } catch {
     return 0; // if we cannot measure, do not block the image
@@ -234,125 +253,228 @@ async function countDistinctColors(buffer: Buffer): Promise<number> {
 }
 
 // ---------------------------------------------------------
-// 1. THE "MAGIC WAND" PIXEL PROCESSOR 
+// BACKGROUND REMOVAL
+// Works for any solid light (white / cream / grey) or dark (black) background:
+//  1. find the background color from the image border
+//  2. learn the logo's real ink colors (palette)
+//  3. every pixel is either background (-> transparent), solid ink (-> opaque), or an anti-aliased edge between
+//     background and an ink color (-> that ink color with partial opacity = clean edge on ANY page color)
+// Faint haze such as stock-photo watermarks is removed too.
 // ---------------------------------------------------------
-async function processImagePixels(buffer: Buffer): Promise<{ buffer: Buffer, type: 'transparent' | 'bg_removed' | 'photo' }> {
+async function removeBackground(buffer: Buffer): Promise<{ buffer: Buffer; type: 'transparent' | 'bg_removed' | 'kept' }> {
   try {
-    const img = sharp(buffer);
-    const metadata = await img.metadata();
-    const width = metadata.width ? metadata.width : 600;
-    const height = metadata.height ? metadata.height : 600;
+    const { data, info } = await sharp(buffer).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    const w = info.width;
+    const h = info.height;
 
-    const { data } = await img.ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-
-    const getPixel = (x: number, y: number) => {
-      const i = (y * width + x) * 4;
-      return [data[i], data[i + 1], data[i + 2], data[i + 3]];
-    };
-
-    const insetX = Math.min(5, Math.floor(width * 0.05));
-    const insetY = Math.min(5, Math.floor(height * 0.05));
-
-    const tl = getPixel(insetX, insetY);
-    const tr = getPixel(width - insetX - 1, insetY);
-    const bl = getPixel(insetX, height - insetY - 1);
-    const br = getPixel(width - insetX - 1, height - insetY - 1);
-
-    // If ANY corner is already transparent (Alpha < 250), it is ALREADY a Transparent Logo!
-    let isAlreadyTransparent = false;
-    if (tl[3] < 250) isAlreadyTransparent = true;
-    if (tr[3] < 250) isAlreadyTransparent = true;
-    if (bl[3] < 250) isAlreadyTransparent = true;
-    if (br[3] < 250) isAlreadyTransparent = true;
-
-    if (isAlreadyTransparent) {
-      return { buffer, type: 'transparent' };
-    }
-
-    const colorDist = (c1: number[], c2: number[]) =>
-      Math.abs(c1[0] - c2[0]) + Math.abs(c1[1] - c2[1]) + Math.abs(c1[2] - c2[2]);
-
-    let cornersMatch = false;
-    if (colorDist(tl, tr) < 30) {
-      if (colorDist(tl, bl) < 30) {
-        if (colorDist(tl, br) < 30) {
-          cornersMatch = true;
-        }
+    // --- border ring (pixel offsets) ---
+    const t = Math.max(2, Math.round(Math.min(w, h) * 0.006));
+    const ring: number[] = [];
+    for (let y = 0; y < h; y++) {
+      const edgeRow = y < t || y >= h - t;
+      if (edgeRow) {
+        for (let x = 0; x < w; x++) ring.push((y * w + x) * 4);
+      } else {
+        for (let x = 0; x < t; x++) ring.push((y * w + x) * 4);
+        for (let x = w - t; x < w; x++) ring.push((y * w + x) * 4);
       }
     }
 
-    if (cornersMatch) {
-      const r = tl[0];
-      const g = tl[1];
-      const b = tl[2];
+    // already transparent (PNG / SVG logo)?
+    let clear = 0;
+    for (let k = 0; k < ring.length; k++) {
+      if (data[ring[k] + 3] < 128) clear++;
+    }
+    if (clear / ring.length >= 0.5) return { buffer, type: 'transparent' };
 
-      let isWhite = false;
-      if (r > 230) {
-        if (g > 230) {
-          if (b > 230) isWhite = true;
+    // --- background color = most common border color ---
+    const modes = new Map<number, { n: number; r: number; g: number; b: number }>();
+    for (let k = 0; k < ring.length; k++) {
+      const o = ring[k];
+      const key = ((data[o] >> 4) << 8) | ((data[o + 1] >> 4) << 4) | (data[o + 2] >> 4);
+      const m = modes.get(key);
+      if (m) {
+        m.n++;
+        m.r += data[o];
+        m.g += data[o + 1];
+        m.b += data[o + 2];
+      } else {
+        modes.set(key, { n: 1, r: data[o], g: data[o + 1], b: data[o + 2] });
+      }
+    }
+    let top = { n: 0, r: 0, g: 0, b: 0 };
+    modes.forEach((m) => {
+      if (m.n > top.n) top = m;
+    });
+    const bg = [top.r / top.n, top.g / top.n, top.b / top.n];
+
+    // is the border really ONE solid color?
+    let matching = 0;
+    const matchD2 = BG_MATCH_DIST * BG_MATCH_DIST;
+    for (let k = 0; k < ring.length; k++) {
+      const o = ring[k];
+      const dr = data[o] - bg[0];
+      const dg = data[o + 1] - bg[1];
+      const db = data[o + 2] - bg[2];
+      if (dr * dr + dg * dg + db * db <= matchD2) matching++;
+    }
+    if (matching / ring.length < BG_BORDER_MATCH) return { buffer, type: 'kept' };   // busy / gradient background
+
+    // only light or dark backgrounds are removed. A mid-tone brand color is part of the design (badge logo) -> keep
+    const isLight = Math.min(bg[0], bg[1], bg[2]) >= 190;
+    const isDark = Math.max(bg[0], bg[1], bg[2]) <= 60;
+    if (!isLight && !isDark) return { buffer, type: 'kept' };
+
+    // --- palette: the logo's real ink colors (everything that is not background) ---
+    const small = await sharp(buffer)
+      .resize({ width: 200, height: 200, fit: 'inside', kernel: 'nearest', withoutEnlargement: true })
+      .ensureAlpha()
+      .raw()
+      .toBuffer();
+    const { clusters, visible } = clusterColors(small);
+    const palette = clusters
+      .filter((c) => {
+        const dr = c.r - bg[0];
+        const dg = c.g - bg[1];
+        const db = c.b - bg[2];
+        const farFromBg = dr * dr + dg * dg + db * db > COLOR_MERGE_DISTANCE * COLOR_MERGE_DISTANCE;
+        return farFromBg && c.n / visible >= 0.003;
+      })
+      .slice(0, 8)                                   // already sorted: most common ink first
+      .map((c) => {
+        const dr = c.r - bg[0];
+        const dg = c.g - bg[1];
+        const db = c.b - bg[2];
+        return { r: Math.round(c.r), g: Math.round(c.g), b: Math.round(c.b), dr, dg, db, len2: dr * dr + dg * dg + db * db };
+      });
+
+    // --- per pixel ---
+    const out = Buffer.from(data);
+    for (let i = 0; i < out.length; i += 4) {
+      const origA = data[i + 3];
+      if (origA === 0) continue;
+      const cr = data[i] - bg[0];
+      const cg = data[i + 1] - bg[1];
+      const cb = data[i + 2] - bg[2];
+
+      let fit = -1;
+      let fitA = 0;
+      for (let k = 0; k < palette.length; k++) {
+        const p = palette[k];
+        let a = (cr * p.dr + cg * p.dg + cb * p.db) / p.len2;   // how much of this ink is in the pixel
+        if (a > 1) a = 1;
+        if (a < 0) a = 0;
+        const er = cr - a * p.dr;
+        const eg = cg - a * p.dg;
+        const eb = cb - a * p.db;
+        if (Math.sqrt(er * er + eg * eg + eb * eb) <= BG_FIT_TOLERANCE) {
+          fit = k;
+          fitA = a;
+          break;                                                // palette is sorted, so the most common ink that explains the pixel wins
         }
       }
 
-      let isBlack = false;
-      if (r < 25) {
-        if (g < 25) {
-          if (b < 25) isBlack = true;
+      if (fit >= 0) {
+        if (fitA < BG_ALPHA_FLOOR) {
+          out[i + 3] = 0;                                       // background / haze
+        } else {
+          const p = palette[fit];
+          out[i] = p.r;
+          out[i + 1] = p.g;
+          out[i + 2] = p.b;
+          out[i + 3] = fitA >= BG_SOLID_ALPHA ? origA : Math.round(fitA * origA);
         }
-      }
-
-      if (isWhite) {
-        const bgColor = tl;
-        const tolerance = 45;
-        const newData = Buffer.from(data);
-        for (let i = 0; i < newData.length; i += 4) {
-          const dist = Math.abs(newData[i] - bgColor[0]) + Math.abs(newData[i + 1] - bgColor[1]) + Math.abs(newData[i + 2] - bgColor[2]);
-          if (dist <= tolerance) {
-            newData[i + 3] = 0;
-          }
-        }
-        const transparentBuffer = await sharp(newData, { raw: { width, height, channels: 4 } }).png().toBuffer();
-        return { buffer: transparentBuffer, type: 'bg_removed' };
-      }
-
-      if (isBlack) {
-        const bgColor = tl;
-        const tolerance = 45;
-        const newData = Buffer.from(data);
-        for (let i = 0; i < newData.length; i += 4) {
-          const dist = Math.abs(newData[i] - bgColor[0]) + Math.abs(newData[i + 1] - bgColor[1]) + Math.abs(newData[i + 2] - bgColor[2]);
-          if (dist <= tolerance) {
-            newData[i + 3] = 0;
-          }
-        }
-        const transparentBuffer = await sharp(newData, { raw: { width, height, channels: 4 } }).png().toBuffer();
-        return { buffer: transparentBuffer, type: 'bg_removed' };
+      } else if (cr * cr + cg * cg + cb * cb <= matchD2) {
+        out[i + 3] = 0;                                         // near-background pixel that matches no ink
       }
     }
 
-    return { buffer, type: 'photo' };
-
-  } catch (err) {
-    return { buffer, type: 'photo' };
+    const cleaned = await sharp(out, { raw: { width: w, height: h, channels: 4 } }).png().toBuffer();
+    return { buffer: cleaned, type: 'bg_removed' };
+  } catch {
+    return { buffer, type: 'kept' };
   }
 }
 
 // ---------------------------------------------------------
-// 2. CIRCULAR CROPPING FOR PHOTOS (Facebook + Instagram profile pictures only)
+// TRIM + SQUARE / LANDSCAPE CANVAS
+// Crops the empty transparent space, adds an even margin, then centers the logo on a transparent canvas that is
+// square or landscape (never portrait), capped at OUTPUT_MAX_SIDE.
 // ---------------------------------------------------------
-async function cropToCircle(buffer: Buffer): Promise<Buffer> {
-  const metadata = await sharp(buffer).metadata();
-  const width = metadata.width ? metadata.width : 600;
-  const height = metadata.height ? metadata.height : 600;
-  const size = Math.min(width, height);
-  const r = size / 2;
+async function trimAndPad(buffer: Buffer): Promise<Buffer | null> {
+  try {
+    const { data, info } = await sharp(buffer).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    const w = info.width;
+    const h = info.height;
 
-  const circleSvg = `<svg height="${size}" width="${size}"><circle cx="${r}" cy="${r}" r="${r}" fill="#fff"/></svg>`;
+    let minX = w, minY = h, maxX = -1, maxY = -1;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (data[(y * w + x) * 4 + 3] > 20) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX < 0) return null;                                  // nothing left after background removal
 
-  return await sharp(buffer)
-    .resize(size, size, { fit: 'cover' })
-    .composite([{ input: Buffer.from(circleSvg), blend: 'dest-in' }])
-    .png()
-    .toBuffer();
+    const cw = maxX - minX + 1;
+    const ch = maxY - minY + 1;
+    const content = await sharp(buffer).extract({ left: minX, top: minY, width: cw, height: ch }).png().toBuffer();
+
+    const pad = Math.round(Math.max(cw, ch) * OUTPUT_PADDING);
+    let canvasW = cw + pad * 2;
+    let canvasH = ch + pad * 2;
+    if (canvasW < canvasH) canvasW = canvasH;                                              // never portrait
+    if (canvasW / canvasH > OUTPUT_MAX_RATIO) canvasH = Math.round(canvasW / OUTPUT_MAX_RATIO); // never ultra-wide
+
+    const left = Math.round((canvasW - cw) / 2);
+    const top = Math.round((canvasH - ch) / 2);
+
+    const canvas = await sharp({
+      create: { width: canvasW, height: canvasH, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },
+    })
+      .composite([{ input: content, left, top }])
+      .png()
+      .toBuffer();
+
+    return await sharp(canvas)
+      .resize({ width: OUTPUT_MAX_SIDE, height: OUTPUT_MAX_SIDE, fit: 'inside', withoutEnlargement: true })
+      .png()
+      .toBuffer();
+  } catch {
+    return null;
+  }
+}
+
+// download -> normalize -> remove background -> color rule -> trim/pad.  Returns null when the image must be skipped.
+async function prepareLogo(
+  raw: Buffer,
+  minShortSide: number,
+  label: string
+): Promise<{ buffer: Buffer; type: 'transparent' | 'bg_removed' | 'kept'; colorCount: number } | null> {
+  const normalized = await normalizeLogoBuffer(raw, minShortSide);
+  if (!normalized) {
+    console.log(`[logo] ${label}: skipped (too small / wrong shape)`);
+    return null;
+  }
+
+  const { buffer: noBg, type } = await removeBackground(normalized);
+
+  const colorCount = await countDistinctColors(noBg);
+  if (colorCount > MAX_LOGO_COLORS) {
+    console.log(`[logo] ${label}: skipped (${colorCount} colors > ${MAX_LOGO_COLORS})`);
+    return null;
+  }
+
+  const finalBuffer = await trimAndPad(noBg);
+  if (!finalBuffer) {
+    console.log(`[logo] ${label}: skipped (nothing left after background removal)`);
+    return null;
+  }
+  return { buffer: finalBuffer, type, colorCount };
 }
 
 // ---------------------------------------------------------
@@ -378,7 +500,7 @@ async function downloadImage(url: string, referer: string): Promise<Buffer | nul
 }
 
 // Rejects tiny icons / absurd aspect ratios using the REAL decoded size (not the HTML width attribute),
-// then converts anything (jpg/webp/avif/svg/gif) to a clean PNG capped at 800px for the color + magic-wand steps.
+// then converts anything (jpg/webp/avif/svg/gif) to a clean PNG capped at 1600px for the background + color steps.
 async function normalizeLogoBuffer(buffer: Buffer, minShortSide: number): Promise<Buffer | null> {
   try {
     const meta = await sharp(buffer, { density: 300 }).metadata();
@@ -394,7 +516,7 @@ async function normalizeLogoBuffer(buffer: Buffer, minShortSide: number): Promis
 
     return await sharp(buffer, { density: 300 })
       .rotate()
-      .resize({ width: 800, height: 800, fit: 'inside', withoutEnlargement: true })
+      .resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true })
       .png()
       .toBuffer();
   } catch {
@@ -673,6 +795,52 @@ function cleanFacebookUrl(rawUrl: string): string {
   }
 }
 
+// ---- Which downloaded image is the PROFILE picture and which is the COVER? ----
+// We do NOT trust the field names alone. A Facebook profile picture is always (near) square,
+// a cover photo is always wide. The real pixel shape decides, so they can never be swapped.
+async function imageRatio(buf: Buffer): Promise<number> {
+  try {
+    const m = await sharp(buf).metadata();
+    const w = m.width ? m.width : 0;
+    const h = m.height ? m.height : 0;
+    if (w === 0 || h === 0) return 0;
+    return w / h;
+  } catch {
+    return 0;
+  }
+}
+
+async function assignFacebookImages(
+  fromProfileField: Buffer | null,
+  fromCoverField: Buffer | null
+): Promise<{ profile: Buffer | null; cover: Buffer | null; swapped: boolean }> {
+  const isSquare = (r: number) => r >= 0.75 && r <= 1.34;
+  const isWide = (r: number) => r >= 1.6;
+
+  const pr = fromProfileField ? await imageRatio(fromProfileField) : 0;
+  const cr = fromCoverField ? await imageRatio(fromCoverField) : 0;
+
+  let profile: Buffer | null = null;
+  let cover: Buffer | null = null;
+  let swapped = false;
+
+  if (fromProfileField && isSquare(pr)) {
+    profile = fromProfileField;
+  } else if (fromCoverField && isSquare(cr)) {
+    profile = fromCoverField;                                              // fields were swapped
+    swapped = true;
+  }
+
+  if (fromCoverField && isWide(cr)) {
+    cover = fromCoverField;
+  } else if (fromProfileField && isWide(pr)) {
+    cover = fromProfileField;                                              // fields were swapped
+    swapped = true;
+  }
+
+  return { profile, cover, swapped };
+}
+
 // One Apify run -> returns BOTH images (so the cover photo costs nothing extra)
 async function scrapeFacebookImages(fbRawUrl: string): Promise<{ profile: Buffer | null; cover: Buffer | null }> {
   const cleanFbUrl = cleanFacebookUrl(fbRawUrl);
@@ -694,7 +862,6 @@ async function scrapeFacebookImages(fbRawUrl: string): Promise<{ profile: Buffer
             pickUrl(data.profilePictureUrl) ||
             pickUrl(data.profilePicture) ||
             pickUrl(data.profilePic) ||
-            pickUrl(data.image) ||
             pickUrl(data.avatar);
 
           coverUrl =
@@ -711,21 +878,23 @@ async function scrapeFacebookImages(fbRawUrl: string): Promise<{ profile: Buffer
     }
   }
 
-  let profile: Buffer | null = null;
+  let fromProfileField: Buffer | null = null;
   if (profileUrl !== '') {
     const highResUrl = profileUrl.replace(/\d+x\d+/g, '960x960');
-    profile = await downloadImage(highResUrl, 'https://www.facebook.com/');
-    if (!profile) {
-      profile = await downloadImage(profileUrl, 'https://www.facebook.com/');
+    fromProfileField = await downloadImage(highResUrl, 'https://www.facebook.com/');
+    if (!fromProfileField) {
+      fromProfileField = await downloadImage(profileUrl, 'https://www.facebook.com/');
     }
   }
 
-  let cover: Buffer | null = null;
+  let fromCoverField: Buffer | null = null;
   if (coverUrl !== '') {
-    cover = await downloadImage(coverUrl, 'https://www.facebook.com/');
+    fromCoverField = await downloadImage(coverUrl, 'https://www.facebook.com/');
   }
 
-  return { profile, cover };
+  const result = await assignFacebookImages(fromProfileField, fromCoverField);
+  console.log(`[logo] facebook: profile=${result.profile ? 'yes' : 'no'} cover=${result.cover ? 'yes' : 'no'}${result.swapped ? ' (fields were swapped, fixed by shape)' : ''}`);
+  return { profile: result.profile, cover: result.cover };
 }
 
 // ---------------------------------------------------------
@@ -848,7 +1017,7 @@ async function uploadToCloudinary(buffer: Buffer, publicId: string): Promise<any
           }
         }
 
-        resolve({ url: result.secure_url, colors: { primary, secondary, tertiary } });
+        resolve({ url: result.secure_url, width: result.width, height: result.height, colors: { primary, secondary, tertiary } });
       }
     );
     uploadStream.end(buffer);
@@ -881,7 +1050,7 @@ function isBadColors(p: string | null, s: string | null, t: string | null): bool
 // ---------------------------------------------------------
 // MAIN API ENDPOINT
 // Order: 1) Website  ->  2) Facebook profile  ->  3) Facebook cover  ->  4) Instagram profile
-// Every source must pass the same rule: more than MAX_LOGO_COLORS (5) distinct colors = skip.
+// Every source goes through the same pipeline: background removal -> max 5 colors -> trim -> square/landscape canvas.
 // ---------------------------------------------------------
 export async function POST(req: Request) {
   try {
@@ -908,31 +1077,15 @@ export async function POST(req: Request) {
     let matchReasons: string[] = [];
     let finalColorCount = 0;
 
-    // Returns null (and uploads NOTHING) when the image has more than MAX_LOGO_COLORS colors.
-    // Circle crop is ONLY for Facebook / Instagram profile photos. Website logos and the cover photo must never be cropped
-    // (a wide 787x273 logo would lose its sides).
-    const processAndUpload = async (buffer: Buffer, allowCircleCrop: boolean, label: string) => {
-      const { buffer: processedBuffer, type } = await processImagePixels(buffer);
-
-      // measured AFTER background removal, so a removed white/black background is not counted as a color
-      const colorCount = await countDistinctColors(processedBuffer);
-      if (colorCount > MAX_LOGO_COLORS) {
-        console.log(`[logo] ${label}: skipped (${colorCount} colors > ${MAX_LOGO_COLORS})`);
-        return null;
-      }
-
-      let finalBuffer = processedBuffer;
-      if (type === 'photo') {
-        if (allowCircleCrop) {
-          finalBuffer = await cropToCircle(processedBuffer);
-        }
-      }
-      const cleanId = `logo_${Date.now()}`;
-      const cData = await uploadToCloudinary(finalBuffer, cleanId);
-      return { cData, type, colorCount };
+    // Returns null (and uploads NOTHING) when the image is skipped (too small, more than 5 colors, empty after bg removal)
+    const processAndUpload = async (raw: Buffer, minShortSide: number, label: string) => {
+      const prepared = await prepareLogo(raw, minShortSide, label);
+      if (!prepared) return null;
+      const cData = await uploadToCloudinary(prepared.buffer, `logo_${Date.now()}`);
+      return { cData, type: prepared.type, colorCount: prepared.colorCount };
     };
 
-    // 1. WEBSITE (best candidates first, verified by real pixel size, then by color count)
+    // 1. WEBSITE (best candidates first)
     if (typeof websiteUrl === 'string') {
       if (websiteUrl.trim() !== '') {
         try {
@@ -950,11 +1103,8 @@ export async function POST(req: Request) {
             const raw = await downloadImage(cand.url, pageUrl);
             if (!raw) continue;
 
-            const normalized = await normalizeLogoBuffer(raw, cand.minShortSide);
-            if (!normalized) continue; // too small (icon) or wrong shape -> try next candidate
-
-            const result = await processAndUpload(normalized, false, `website candidate ${i + 1}`);
-            if (!result) continue;     // more than 5 colors -> try next candidate
+            const result = await processAndUpload(raw, cand.minShortSide, `website candidate ${i + 1}`);
+            if (!result) continue;     // icon / more than 5 colors -> try next candidate
 
             if (isBadColors(result.cData.colors.primary, result.cData.colors.secondary, result.cData.colors.tertiary)) {
               continue;
@@ -981,7 +1131,7 @@ export async function POST(req: Request) {
           const fb = await scrapeFacebookImages(fbUrl);
 
           if (fb.profile) {
-            const result = await processAndUpload(fb.profile, true, 'facebook profile');
+            const result = await processAndUpload(fb.profile, 100, 'facebook profile');
             if (result) {
               finalCloudinaryData = result.cData;
               source = 'facebook';
@@ -992,7 +1142,7 @@ export async function POST(req: Request) {
 
           if (!finalCloudinaryData) {
             if (fb.cover) {
-              const result = await processAndUpload(fb.cover, false, 'facebook cover');
+              const result = await processAndUpload(fb.cover, 100, 'facebook cover');
               if (result) {
                 finalCloudinaryData = result.cData;
                 source = 'facebook_cover';
@@ -1011,7 +1161,7 @@ export async function POST(req: Request) {
         if (igUrl.trim() !== '') {
           const igBuffer = await scrapeInstagramPic(igUrl);
           if (igBuffer) {
-            const result = await processAndUpload(igBuffer, true, 'instagram profile');
+            const result = await processAndUpload(igBuffer, 100, 'instagram profile');
             if (result) {
               finalCloudinaryData = result.cData;
               source = 'instagram';
@@ -1034,6 +1184,8 @@ export async function POST(req: Request) {
         logoSourceUrl: '',
         matchReasons: [],
         colorCount: 0,
+        width: 0,
+        height: 0,
         colors: { primary: null, secondary: null, tertiary: null }
       });
     }
@@ -1041,12 +1193,14 @@ export async function POST(req: Request) {
     return NextResponse.json({
       success: true,
       sourceUsed: source,                                        // website | facebook | facebook_cover | instagram
-      processingResult: finalType,
+      processingResult: finalType,                               // transparent | bg_removed | kept
       logoUrl: optimizedDeliveryUrl(finalCloudinaryData.url),   // AVIF/WebP auto-optimized
-      logoOriginalUrl: finalCloudinaryData.url,                  // lossless PNG master
+      logoOriginalUrl: finalCloudinaryData.url,                  // lossless PNG master (transparent)
       logoSourceUrl: logoSourceUrl,                              // where on the website it came from
       matchReasons: matchReasons,                                // why it won (for debugging)
       colorCount: finalColorCount,                               // distinct colors found (for tuning)
+      width: finalCloudinaryData.width,                          // final canvas size (square or landscape)
+      height: finalCloudinaryData.height,
       colors: finalCloudinaryData.colors
     });
 
