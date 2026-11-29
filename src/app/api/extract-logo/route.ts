@@ -55,6 +55,18 @@ function str(v: unknown): string {
   return '';
 }
 
+// Apify fields can be a plain string OR an object like { url: "..." } / { uri: "..." }
+function pickUrl(v: unknown): string {
+  if (typeof v === 'string') return v;
+  if (v && typeof v === 'object') {
+    const o = v as any;
+    if (str(o.url) !== '') return str(o.url);
+    if (str(o.src) !== '') return str(o.src);
+    if (str(o.uri) !== '') return str(o.uri);
+  }
+  return '';
+}
+
 function stripWww(host: string): string {
   const h = host.toLowerCase();
   if (h.startsWith('www.')) return h.substring(4);
@@ -146,6 +158,79 @@ function ldImageUrl(v: any): string {
     return str(v.contentUrl);
   }
   return '';
+}
+
+// ---------------------------------------------------------
+// COLOR RULE (one formula for Website, Facebook profile, Facebook cover and Instagram)
+// An image with MORE than MAX_LOGO_COLORS distinct colors is a photo, not a logo -> skip it.
+// ---------------------------------------------------------
+const MAX_LOGO_COLORS = 5;        // 6+ distinct colors => skip
+const MIN_COLOR_SHARE = 0.02;     // a color only counts if it covers >= 2% of the visible pixels (ignores anti-aliasing / JPEG noise)
+const COLOR_MERGE_DISTANCE = 60;  // two shades closer than this (RGB distance) are treated as the SAME color
+
+// Counts the distinct colors of an image. Transparent pixels are ignored,
+// so a logo whose background was already removed is only measured on the logo itself.
+async function countDistinctColors(buffer: Buffer): Promise<number> {
+  try {
+    // Small + "nearest" kernel = fast, and the resize does not invent blended colors
+    const { data } = await sharp(buffer)
+      .resize({ width: 160, height: 160, fit: 'inside', kernel: 'nearest', withoutEnlargement: true })
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    // Step 1: group pixels into coarse buckets (16 levels per channel)
+    const buckets = new Map<number, { n: number; r: number; g: number; b: number }>();
+    let visible = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < 128) continue;
+      visible++;
+      const key = ((data[i] >> 4) << 8) | ((data[i + 1] >> 4) << 4) | (data[i + 2] >> 4);
+      const bucket = buckets.get(key);
+      if (bucket) {
+        bucket.n++;
+        bucket.r += data[i];
+        bucket.g += data[i + 1];
+        bucket.b += data[i + 2];
+      } else {
+        buckets.set(key, { n: 1, r: data[i], g: data[i + 1], b: data[i + 2] });
+      }
+    }
+    if (visible === 0) return Number.POSITIVE_INFINITY; // nothing visible = not a usable logo
+
+    // Step 2: merge buckets whose average colors are close (so a gradient / soft edge is not counted as many colors)
+    const list = Array.from(buckets.values())
+      .map((x) => ({ n: x.n, r: x.r / x.n, g: x.g / x.n, b: x.b / x.n }))
+      .sort((a, b) => b.n - a.n);
+
+    const clusters: { r: number; g: number; b: number; n: number }[] = [];
+    const maxD2 = COLOR_MERGE_DISTANCE * COLOR_MERGE_DISTANCE;
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      let nearest = -1;
+      let nearestD2 = Number.POSITIVE_INFINITY;
+      for (let j = 0; j < clusters.length; j++) {
+        const dr = clusters[j].r - item.r;
+        const dg = clusters[j].g - item.g;
+        const db = clusters[j].b - item.b;
+        const d2 = dr * dr + dg * dg + db * db;
+        if (d2 < nearestD2) {
+          nearestD2 = d2;
+          nearest = j;
+        }
+      }
+      if (nearest >= 0 && nearestD2 <= maxD2) {
+        clusters[nearest].n += item.n;
+      } else {
+        clusters.push({ r: item.r, g: item.g, b: item.b, n: item.n });
+      }
+    }
+
+    // Step 3: only colors that cover a real part of the image count
+    return clusters.filter((c) => c.n / visible >= MIN_COLOR_SHARE).length;
+  } catch {
+    return 0; // if we cannot measure, do not block the image
+  }
 }
 
 // ---------------------------------------------------------
@@ -542,7 +627,7 @@ async function extractLogoCandidates(websiteUrl: string, domain: string): Promis
 }
 
 // ---------------------------------------------------------
-// 4. FACEBOOK SCRAPER
+// 4. FACEBOOK SCRAPER (profile picture + cover photo, ONE Apify run for both)
 // ---------------------------------------------------------
 function cleanFacebookUrl(rawUrl: string): string {
   if (!rawUrl) return "";
@@ -561,11 +646,25 @@ function cleanFacebookUrl(rawUrl: string): string {
     if (urlObj.hostname.includes("facebook.com")) urlObj.hostname = "www.facebook.com";
     const segments = urlObj.pathname.split("/").filter(Boolean);
     if (segments.length > 0) {
-      if (segments[0] === "profile.php") {
+      const first = segments[0].toLowerCase();
+
+      if (first === "profile.php") {
         const profileId = urlObj.searchParams.get("id");
         if (profileId) return `https://www.facebook.com/profile.php?id=${profileId}`;
         return `https://www.facebook.com/`;
       }
+
+      // New page format: facebook.com/p/Alis-Pet-Grooming-61565518620536/
+      // (old code returned just "facebook.com/p", which is not a page)
+      if (first === "p" && segments.length >= 2) {
+        return `https://www.facebook.com/p/${segments[1]}`;
+      }
+
+      // facebook.com/people/Name/123456  and  facebook.com/pages/Name/123456
+      if ((first === "people" || first === "pages") && segments.length >= 3) {
+        return `https://www.facebook.com/${segments[0]}/${segments[1]}/${segments[2]}`;
+      }
+
       return `https://www.facebook.com/${segments[0]}`;
     }
     return `https://www.facebook.com/`;
@@ -574,10 +673,12 @@ function cleanFacebookUrl(rawUrl: string): string {
   }
 }
 
-async function scrapeFacebookPic(fbRawUrl: string): Promise<Buffer | null> {
+// One Apify run -> returns BOTH images (so the cover photo costs nothing extra)
+async function scrapeFacebookImages(fbRawUrl: string): Promise<{ profile: Buffer | null; cover: Buffer | null }> {
   const cleanFbUrl = cleanFacebookUrl(fbRawUrl);
   let attempts = 0;
-  let rawImageUrl = "";
+  let profileUrl = "";
+  let coverUrl = "";
 
   while (attempts < APIFY_TOKENS.length) {
     try {
@@ -588,25 +689,19 @@ async function scrapeFacebookPic(fbRawUrl: string): Promise<Buffer | null> {
       if (items) {
         if (items[0]) {
           const data = items[0] as any;
-          if (data.profilePictureUrl) {
-            rawImageUrl = data.profilePictureUrl;
-          } else if (data.profilePicture) {
-            rawImageUrl = data.profilePicture;
-          } else if (data.profilePic) {
-            rawImageUrl = data.profilePic;
-          } else if (data.image) {
-            rawImageUrl = data.image;
-          } else if (data.avatar) {
-            rawImageUrl = data.avatar;
-          }
 
-          if (typeof rawImageUrl === 'object') {
-            if ((rawImageUrl as any).url) {
-              rawImageUrl = (rawImageUrl as any).url;
-            } else if ((rawImageUrl as any).src) {
-              rawImageUrl = (rawImageUrl as any).src;
-            }
-          }
+          profileUrl =
+            pickUrl(data.profilePictureUrl) ||
+            pickUrl(data.profilePicture) ||
+            pickUrl(data.profilePic) ||
+            pickUrl(data.image) ||
+            pickUrl(data.avatar);
+
+          coverUrl =
+            pickUrl(data.coverPhotoUrl) ||
+            pickUrl(data.coverPhoto) ||
+            pickUrl(data.coverImage) ||
+            pickUrl(data.cover);
         }
       }
       break;
@@ -616,21 +711,25 @@ async function scrapeFacebookPic(fbRawUrl: string): Promise<Buffer | null> {
     }
   }
 
-  if (rawImageUrl) {
-    const highResUrl = rawImageUrl.replace(/\d+x\d+/g, '960x960');
-    let imgRes = await fetch(highResUrl);
-    if (!imgRes.ok) {
-      imgRes = await fetch(rawImageUrl);
-    }
-    if (imgRes.ok) {
-      return Buffer.from(await imgRes.arrayBuffer());
+  let profile: Buffer | null = null;
+  if (profileUrl !== '') {
+    const highResUrl = profileUrl.replace(/\d+x\d+/g, '960x960');
+    profile = await downloadImage(highResUrl, 'https://www.facebook.com/');
+    if (!profile) {
+      profile = await downloadImage(profileUrl, 'https://www.facebook.com/');
     }
   }
-  return null;
+
+  let cover: Buffer | null = null;
+  if (coverUrl !== '') {
+    cover = await downloadImage(coverUrl, 'https://www.facebook.com/');
+  }
+
+  return { profile, cover };
 }
 
 // ---------------------------------------------------------
-// 4b. INSTAGRAM SCRAPER (fallback after Website + Facebook)
+// 4b. INSTAGRAM SCRAPER (fallback after Website + Facebook profile + Facebook cover)
 // ---------------------------------------------------------
 // First path segments on instagram.com that are NOT a profile (posts, reels, explore, etc.)
 const INSTAGRAM_NON_PROFILE_PATHS = [
@@ -781,6 +880,8 @@ function isBadColors(p: string | null, s: string | null, t: string | null): bool
 
 // ---------------------------------------------------------
 // MAIN API ENDPOINT
+// Order: 1) Website  ->  2) Facebook profile  ->  3) Facebook cover  ->  4) Instagram profile
+// Every source must pass the same rule: more than MAX_LOGO_COLORS (5) distinct colors = skip.
 // ---------------------------------------------------------
 export async function POST(req: Request) {
   try {
@@ -790,12 +891,14 @@ export async function POST(req: Request) {
     let fbUrl = lead.Facebook;
     if (!fbUrl) fbUrl = lead.facebookurl;
     if (!fbUrl) fbUrl = lead.aifacebook;
+    if (!fbUrl) fbUrl = lead.aifacebookurl;
     if (!fbUrl) fbUrl = lead["extracted facebook"];
 
     // Instagram field names mirror the Facebook ones above. Rename here if your lead payload uses different keys.
     let igUrl = lead.Instagram;
     if (!igUrl) igUrl = lead.instagramurl;
     if (!igUrl) igUrl = lead.aiinstagram;
+    if (!igUrl) igUrl = lead.aiinstagramurl;
     if (!igUrl) igUrl = lead["extracted instagram"];
 
     let finalCloudinaryData: any = null;
@@ -803,11 +906,21 @@ export async function POST(req: Request) {
     let source = 'none';
     let logoSourceUrl = '';
     let matchReasons: string[] = [];
+    let finalColorCount = 0;
 
-    // circle crop is ONLY for Facebook / Instagram profile photos. Website logos must never be cropped
+    // Returns null (and uploads NOTHING) when the image has more than MAX_LOGO_COLORS colors.
+    // Circle crop is ONLY for Facebook / Instagram profile photos. Website logos and the cover photo must never be cropped
     // (a wide 787x273 logo would lose its sides).
-    const processAndUpload = async (buffer: Buffer, allowCircleCrop: boolean) => {
+    const processAndUpload = async (buffer: Buffer, allowCircleCrop: boolean, label: string) => {
       const { buffer: processedBuffer, type } = await processImagePixels(buffer);
+
+      // measured AFTER background removal, so a removed white/black background is not counted as a color
+      const colorCount = await countDistinctColors(processedBuffer);
+      if (colorCount > MAX_LOGO_COLORS) {
+        console.log(`[logo] ${label}: skipped (${colorCount} colors > ${MAX_LOGO_COLORS})`);
+        return null;
+      }
+
       let finalBuffer = processedBuffer;
       if (type === 'photo') {
         if (allowCircleCrop) {
@@ -816,10 +929,10 @@ export async function POST(req: Request) {
       }
       const cleanId = `logo_${Date.now()}`;
       const cData = await uploadToCloudinary(finalBuffer, cleanId);
-      return { cData, type };
+      return { cData, type, colorCount };
     };
 
-    // 1. Try Website Extraction (best candidates first, verified by real pixel size)
+    // 1. WEBSITE (best candidates first, verified by real pixel size, then by color count)
     if (typeof websiteUrl === 'string') {
       if (websiteUrl.trim() !== '') {
         try {
@@ -840,7 +953,9 @@ export async function POST(req: Request) {
             const normalized = await normalizeLogoBuffer(raw, cand.minShortSide);
             if (!normalized) continue; // too small (icon) or wrong shape -> try next candidate
 
-            const result = await processAndUpload(normalized, false);
+            const result = await processAndUpload(normalized, false, `website candidate ${i + 1}`);
+            if (!result) continue;     // more than 5 colors -> try next candidate
+
             if (isBadColors(result.cData.colors.primary, result.cData.colors.secondary, result.cData.colors.tertiary)) {
               continue;
             }
@@ -848,6 +963,7 @@ export async function POST(req: Request) {
             finalCloudinaryData = result.cData;
             source = 'website';
             finalType = result.type;
+            finalColorCount = result.colorCount;
             logoSourceUrl = cand.url;
             matchReasons = cand.reasons;
             break;
@@ -858,37 +974,56 @@ export async function POST(req: Request) {
       }
     }
 
-    // 2. Try Facebook Fallback
+    // 2 + 3. FACEBOOK: profile picture first, then cover photo (one Apify run feeds both)
     if (!finalCloudinaryData) {
-      if (fbUrl) {
+      if (typeof fbUrl === 'string') {
         if (fbUrl.trim() !== '') {
-          const fbBuffer = await scrapeFacebookPic(fbUrl);
-          if (fbBuffer) {
-            const result = await processAndUpload(fbBuffer, true);
-            finalCloudinaryData = result.cData;
-            source = 'facebook';
-            finalType = result.type;
+          const fb = await scrapeFacebookImages(fbUrl);
+
+          if (fb.profile) {
+            const result = await processAndUpload(fb.profile, true, 'facebook profile');
+            if (result) {
+              finalCloudinaryData = result.cData;
+              source = 'facebook';
+              finalType = result.type;
+              finalColorCount = result.colorCount;
+            }
+          }
+
+          if (!finalCloudinaryData) {
+            if (fb.cover) {
+              const result = await processAndUpload(fb.cover, false, 'facebook cover');
+              if (result) {
+                finalCloudinaryData = result.cData;
+                source = 'facebook_cover';
+                finalType = result.type;
+                finalColorCount = result.colorCount;
+              }
+            }
           }
         }
       }
     }
 
-    // 3. Try Instagram Fallback (only when Website AND Facebook found nothing)
+    // 4. INSTAGRAM profile picture (only when Website, Facebook profile AND Facebook cover all failed)
     if (!finalCloudinaryData) {
       if (typeof igUrl === 'string') {
         if (igUrl.trim() !== '') {
           const igBuffer = await scrapeInstagramPic(igUrl);
           if (igBuffer) {
-            const result = await processAndUpload(igBuffer, true);
-            finalCloudinaryData = result.cData;
-            source = 'instagram';
-            finalType = result.type;
+            const result = await processAndUpload(igBuffer, true, 'instagram profile');
+            if (result) {
+              finalCloudinaryData = result.cData;
+              source = 'instagram';
+              finalType = result.type;
+              finalColorCount = result.colorCount;
+            }
           }
         }
       }
     }
 
-    // 4. NO MORE TEXT LOGO GENERATION! Just skip if nothing is found.
+    // 5. NO MORE TEXT LOGO GENERATION! Just skip if nothing is found.
     if (!finalCloudinaryData) {
       return NextResponse.json({
         success: true,
@@ -898,18 +1033,20 @@ export async function POST(req: Request) {
         logoOriginalUrl: '',
         logoSourceUrl: '',
         matchReasons: [],
+        colorCount: 0,
         colors: { primary: null, secondary: null, tertiary: null }
       });
     }
 
     return NextResponse.json({
       success: true,
-      sourceUsed: source,
+      sourceUsed: source,                                        // website | facebook | facebook_cover | instagram
       processingResult: finalType,
       logoUrl: optimizedDeliveryUrl(finalCloudinaryData.url),   // AVIF/WebP auto-optimized
       logoOriginalUrl: finalCloudinaryData.url,                  // lossless PNG master
       logoSourceUrl: logoSourceUrl,                              // where on the website it came from
       matchReasons: matchReasons,                                // why it won (for debugging)
+      colorCount: finalColorCount,                               // distinct colors found (for tuning)
       colors: finalCloudinaryData.colors
     });
 
