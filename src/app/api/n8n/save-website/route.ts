@@ -1,13 +1,6 @@
 import { NextResponse } from 'next/server';
-import { v2 as cloudinary } from 'cloudinary';
 import { db } from '@/lib/firebase';
 import { doc, updateDoc, setDoc, getDoc } from 'firebase/firestore';
-
-cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-  api_key: process.env.CLOUDINARY_API_KEY,
-  api_secret: process.env.CLOUDINARY_API_SECRET,
-});
 
 function getContrastColor(hexColor: string) {
   if (!hexColor) return "#ffffff";
@@ -29,30 +22,9 @@ function isDarkColor(hexColor: string) {
   return yiq < 128;
 }
 
-function applyCloudinaryTransform(url: string, transform: string) {
-  if (!url) return "";
-  if (url.includes("res.cloudinary.com") && url.includes("/upload/")) {
-    return url.replace(/\/upload\/(?:[^/]+\/)?v/, `/upload/${transform}/v`);
-  }
-  return url;
-}
-
-async function uploadToCloudinary(
-  source: string,
-  publicId: string,
-  transform: string
-): Promise<string | null> {
-  try {
-    const res = await cloudinary.uploader.upload(source, {
-      folder: "nexpetcare-demos",
-      public_id: publicId,
-      overwrite: true,
-      resource_type: "image",
-    });
-    return applyCloudinaryTransform(res.secure_url, transform);
-  } catch {
-    return null;
-  }
+function initialsAvatar(name: string, bgHex: string) {
+  const cleanBg = bgHex.replace('#', '');
+  return `https://ui-avatars.com/api/?name=${encodeURIComponent(name || "Pet Owner")}&background=${cleanBg}&color=ffffff&size=128&bold=true`;
 }
 
 export async function POST(req: Request) {
@@ -62,15 +34,18 @@ export async function POST(req: Request) {
       aiData,
       logoUrl,
       forcedPrimaryColor,
-      heroImageBase64 = "",
       realPhotos = [],
       realReviews = [],
+      hoursSummary = "",
       lat,
       lng
     } = await req.json();
 
-    if (!email || !aiData) {
-      return NextResponse.json({ success: false, error: "Missing data" }, { status: 400 });
+    if (!email) {
+      return NextResponse.json({ success: false, error: "Missing email" }, { status: 400 });
+    }
+    if (!aiData || typeof aiData !== "object") {
+      return NextResponse.json({ success: false, error: "Missing aiData" }, { status: 400 });
     }
 
     const docId = email.toLowerCase().trim();
@@ -107,11 +82,9 @@ export async function POST(req: Request) {
       }
 
       if (dbPhotos.length === 0 && Array.isArray(dbData.imageUrls)) {
-        dbPhotos = dbData.imageUrls;
-      }
-
-      if (dbReviews.length === 0 && Array.isArray(dbData.reviews)) {
-        dbReviews = dbData.reviews;
+        dbPhotos = dbData.imageUrls.filter(
+          (u: unknown) => typeof u === "string" && u.startsWith("http") && !/streetviewpixels|fbcdn\.net/i.test(u)
+        );
       }
 
       if (!dbLat && dbData.latitude) dbLat = dbData.latitude;
@@ -120,7 +93,7 @@ export async function POST(req: Request) {
 
     const phoneHref = realPhone !== "Contact Us" ? `tel:${realPhone.replace(/[^0-9+]/g, '')}` : "#contact";
 
-    // Enforce contrast-safe primary color
+    // Contrast-safe primary color
     let pColor = (forcedPrimaryColor || aiData.primaryColor || "#0F766E").trim().toUpperCase();
     if (["#FFFFFF", "#FFFFFE", "#000000", "#010101"].includes(pColor)) {
       pColor = "#0F766E";
@@ -147,35 +120,7 @@ export async function POST(req: Request) {
       count++;
     }
 
-    // Parallel Cloudinary uploads: 1 generated AI hero + up to 6 real salon/pet photos
-    const heroUploadPromise = heroImageBase64
-      ? uploadToCloudinary(
-          `data:image/png;base64,${heroImageBase64}`,
-          `${finalSlug}-hero`,
-          "f_auto,q_auto:good,c_limit,w_1600"
-        )
-      : Promise.resolve(null);
-
-    const candidatePhotos = dbPhotos
-      .filter((u) => typeof u === "string" && u.startsWith("http"))
-      .slice(0, 6);
-
-    const photoUploadPromises = candidatePhotos.map((url, idx) =>
-      uploadToCloudinary(
-        url,
-        `${finalSlug}-pet-${idx + 1}`,
-        "f_auto,q_auto:good,c_fill,g_auto,w_800,h_600"
-      )
-    );
-
-    const [uploadedHeroUrl, ...uploadedPhotoResults] = await Promise.all([
-      heroUploadPromise,
-      ...photoUploadPromises,
-    ]);
-
-    const optimizedHero = uploadedHeroUrl || "https://nexpetcare.com/demowebsite/homepageimage.avif";
-    const validRealPhotos = uploadedPhotoResults.filter((u): u is string => Boolean(u));
-
+    // Direct Google Maps photos for slider & about section (fallback to starter assets only if < 3 photos)
     const fallbackSlider = [
       "https://nexpetcare.com/demowebsite/1.avif",
       "https://nexpetcare.com/demowebsite/2.avif",
@@ -185,14 +130,17 @@ export async function POST(req: Request) {
       "https://nexpetcare.com/demowebsite/6.avif"
     ];
 
-    const sliderItems = (validRealPhotos.length >= 3 ? validRealPhotos : fallbackSlider).map((src, idx) => ({
+    const validDirectPhotos = dbPhotos
+      .filter((u) => typeof u === "string" && u.startsWith("http"))
+      .slice(0, 8);
+
+    const sliderItems = (validDirectPhotos.length >= 3 ? validDirectPhotos : fallbackSlider).map((src, idx) => ({
       image: src,
       alt: `${aiData.businessName} Pet ${idx + 1}`,
       className: ""
     }));
 
-    const aboutPhoto = validRealPhotos[0] || "https://nexpetcare.com/demowebsite/about.avif";
-    const optimizedLogo = applyCloudinaryTransform(logoUrl, "f_auto,q_auto:good,c_limit,w_400");
+    const aboutPhoto = validDirectPhotos[0] || "https://nexpetcare.com/demowebsite/about.avif";
 
     // Non-blank stats even when < 10 or 0 reviews
     const statScore = aiData.rating && String(aiData.rating).trim() !== "" ? String(aiData.rating) : "1-on-1";
@@ -207,32 +155,39 @@ export async function POST(req: Request) {
       : encodeURIComponent(`${aiData.businessName} ${realAddress}`);
     const realMapEmbed = `https://maps.google.com/maps?q=${mapQuery}&z=15&output=embed`;
 
-    // Real reviews if available, otherwise clean local fallback
+    // Real Google Reviews + real Google profile photos (or clean initials avatar)
     const r1 = dbReviews[0] || {
       name: "Sarah M.",
       role: "Local Pet Parent",
-      text: `“So grateful we found ${aiData.businessName}! Patient, gentle handling and our pup came home looking and smelling amazing.”`
+      text: `“So grateful we found ${aiData.businessName}! Patient, gentle handling and our pup came home looking and smelling amazing.”`,
+      avatar: ""
     };
     const r2 = dbReviews[1] || {
       name: "James T.",
       role: "Dog Owner",
-      text: `“Calm environment with zero rushing. You can tell they genuinely care about keeping pets comfortable the entire visit.”`
+      text: `“Calm environment with zero rushing. You can tell they genuinely care about keeping pets comfortable the entire visit.”`,
+      avatar: ""
     };
     const r3 = dbReviews[2] || {
       name: "Emily R.",
       role: "Pet Owner",
-      text: `“Best grooming experience we've had. Clear communication, easy scheduling, and top-notch attention to detail.”`
+      text: `“Best grooming experience we've had. Clear communication, easy scheduling, and top-notch attention to detail.”`,
+      avatar: ""
     };
 
     const safeStatsHeading = aiData.statsHeading
       ? aiData.statsHeading.replace(/`/g, '')
       : "Dedicated to Calm, Gentle Pet Care";
 
+    const addressWithHours = hoursSummary
+      ? `${realAddress} (${hoursSummary})`
+      : realAddress;
+
     const websiteOneData = {
       theme: { primaryColor: pColor },
       navbar: {
         section: { bg: bgLight, className: "" },
-        logo: { src: optimizedLogo, alt: `${aiData.businessName} Logo`, className: "" },
+        logo: { src: logoUrl, alt: `${aiData.businessName} Logo`, className: "" },
         styling: { linkColor: mutedText, linkHoverColor: darkText },
         cta: { label: aiData.navbarCta, href: "#contact", bg: pColor, text: btnTextColor, className: "" },
         links: [
@@ -248,8 +203,9 @@ export async function POST(req: Request) {
         section: { bg: bgLight, className: "" },
         heading: { text: aiData.heroHeading, color: darkText, className: "" },
         description: { text: aiData.heroDesc, color: darkText, className: "" },
-        image: { src: optimizedHero, className: "", imagecolor: pColor },
-        mobileImage: { src: optimizedHero, className: "", imagecolor: pColor },
+        // Uses your AutoMaskImage component with pColor smock tinting
+        image: { src: "https://nexpetcare.com/demowebsite/homepageimage.avif", className: "", imagecolor: pColor },
+        mobileImage: { src: "https://nexpetcare.com/demowebsite/heropageimagesmallscreen.avif", className: "", imagecolor: pColor },
         cta: { label: aiData.heroCta, href: "#contact", bg: pColor, text: btnTextColor, className: "" },
         socialProof: { stars: 5, starColor: pColor, text: aiData.socialProof, textColor: darkText, className: "" }
       },
@@ -338,15 +294,45 @@ export async function POST(req: Request) {
         description: { text: aiData.reviewsDesc, color: mutedText, className: "" },
         columns: {
           col1: [
-            { type: "review", name: r1.name, role: r1.role || "Pet Owner", text: r1.text, avatar: "https://nexpetcare.com/demowebsite/person1.webp", bg: bgOffWhite, textColor: mutedText, titleColor: darkText, starColor: pColor },
+            {
+              type: "review",
+              name: r1.name,
+              role: r1.role,
+              text: r1.text,
+              avatar: r1.avatar || initialsAvatar(r1.name, pColor),
+              bg: bgOffWhite,
+              textColor: mutedText,
+              titleColor: darkText,
+              starColor: pColor
+            },
             { type: "stat-numeric", score: statScore, scale: statMax, subtext: statLabel, bg: pColor, scoreColor: btnTextColor, textColor: btnTextColor, starColor: btnTextColor }
           ],
           col2: [
-            { type: "review", name: r2.name, role: r2.role || "Pet Owner", text: r2.text, avatar: "https://nexpetcare.com/demowebsite/person2.webp", bg: bgOffWhite, textColor: mutedText, titleColor: darkText, starColor: pColor }
+            {
+              type: "review",
+              name: r2.name,
+              role: r2.role,
+              text: r2.text,
+              avatar: r2.avatar || initialsAvatar(r2.name, pColor),
+              bg: bgOffWhite,
+              textColor: mutedText,
+              titleColor: darkText,
+              starColor: pColor
+            }
           ],
           col3: [
             { type: "stat-image", image: "https://nexpetcare.com/demowebsite/reviewcard.avif", heading: "1-on-1", subtext: "Gentle, Patient Handling", bg: pColor, textColor: btnTextColor, iconColor: btnTextColor },
-            { type: "review", name: r3.name, role: r3.role || "Pet Owner", text: r3.text, avatar: "https://nexpetcare.com/demowebsite/person3.webp", bg: bgOffWhite, textColor: mutedText, titleColor: darkText, starColor: pColor }
+            {
+              type: "review",
+              name: r3.name,
+              role: r3.role,
+              text: r3.text,
+              avatar: r3.avatar || initialsAvatar(r3.name, pColor),
+              bg: bgOffWhite,
+              textColor: mutedText,
+              titleColor: darkText,
+              starColor: pColor
+            }
           ]
         }
       },
@@ -387,7 +373,7 @@ export async function POST(req: Request) {
       },
       footer: {
         section: { bg: "#fdfdfd", className: "" },
-        logo: { src: optimizedLogo, alt: `${aiData.businessName} Logo`, className: "" },
+        logo: { src: logoUrl, alt: `${aiData.businessName} Logo`, className: "" },
         styling: { textColor: darkText, mutedColor: mutedText, iconBg: pColor, iconText: btnTextColor },
         disclaimer: "The information provided on this website is for general informational purposes only. Please consult with our grooming team regarding your pet's specific coat and care needs.",
         quickLinks: [
@@ -403,11 +389,11 @@ export async function POST(req: Request) {
           { label: "Cancellation Policy", href: "#" }
         ],
         info: {
-          address: realAddress,
+          address: addressWithHours,
           phone: { label: realPhone, href: phoneHref },
           email: { label: email, href: `mailto:${email}` },
           mapEmbedUrl: realMapEmbed,
-          storefrontImage: { src: aboutPhoto }
+          storefrontImage: { src: "" }
         },
         copyright: `Copyright © ${new Date().getFullYear()} ${aiData.businessName}. All rights reserved.`,
         socials: { facebook: realFacebook, instagram: realInstagram }
@@ -436,8 +422,8 @@ export async function POST(req: Request) {
       success: true,
       slug: finalSlug,
       url: `https://nexpetcare.com/${finalSlug}`,
-      uploadedRealPhotosCount: validRealPhotos.length,
-      customHeroGenerated: Boolean(uploadedHeroUrl),
+      realPhotosInjected: validDirectPhotos.length,
+      realReviewsInjected: dbReviews.length,
       message: "Website configured and saved successfully."
     });
   } catch (error: any) {
