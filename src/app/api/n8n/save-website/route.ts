@@ -274,11 +274,41 @@ export async function POST(req: Request) {
         heading: { text: aiData.processHeading, color: darkText, className: "" },
         description: { text: aiData.processDesc, color: mutedText, className: "" },
         styling: { lineColor: pColor, className: "" },
-        steps: [
-          { id: "01", title: "Book your appointment", titleColor: darkText, description: "Call, text, or send a quick request to grab a time that fits your schedule.", descColor: mutedText, image: "https://nexpetcare.com/demowebsite/step1.avif", className: "" },
-          { id: "02", title: "Drop off your pet", titleColor: darkText, description: "Bring your pet in at your scheduled time for calm, patient one-on-one care.", descColor: mutedText, image: "https://nexpetcare.com/demowebsite/step2.avif", className: "" },
-          { id: "03", title: "Pick up a happy pet", titleColor: darkText, description: "Pick up your freshly groomed companion looking and feeling their best.", descColor: mutedText, image: "https://nexpetcare.com/demowebsite/step3.avif", className: "" }
-        ]
+        steps: Array.isArray(aiData.processSteps) && aiData.processSteps.length === 3
+          ? [
+              {
+                id: "01",
+                title: aiData.processSteps[0].title,
+                titleColor: darkText,
+                description: aiData.processSteps[0].description,
+                descColor: mutedText,
+                image: "https://nexpetcare.com/demowebsite/step1.avif",
+                className: ""
+              },
+              {
+                id: "02",
+                title: aiData.processSteps[1].title,
+                titleColor: darkText,
+                description: aiData.processSteps[1].description,
+                descColor: mutedText,
+                image: "https://nexpetcare.com/demowebsite/step2.avif",
+                className: ""
+              },
+              {
+                id: "03",
+                title: aiData.processSteps[2].title,
+                titleColor: darkText,
+                description: aiData.processSteps[2].description,
+                descColor: mutedText,
+                image: "https://nexpetcare.com/demowebsite/step3.avif",
+                className: ""
+              }
+            ]
+          : [
+              { id: "01", title: "Book your appointment", titleColor: darkText, description: "Call, text, or send a quick request to grab a time that fits your schedule.", descColor: mutedText, image: "https://nexpetcare.com/demowebsite/step1.avif", className: "" },
+              { id: "02", title: "Drop off your pet", titleColor: darkText, description: "Bring your pet in at your scheduled time for calm, patient one-on-one care.", descColor: mutedText, image: "https://nexpetcare.com/demowebsite/step2.avif", className: "" },
+              { id: "03", title: "Pick up a happy pet", titleColor: darkText, description: "Pick up your freshly groomed companion looking and feeling their best.", descColor: mutedText, image: "https://nexpetcare.com/demowebsite/step3.avif", className: "" }
+            ]
       },
       comparison: {
         section: { bg: bgLight, className: "" },
