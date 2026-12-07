@@ -240,3 +240,7 @@ main()
     console.error("Error:", e?.message || e);
     process.exit(1);
   });
+
+  //npx tsx scripts/cleanup-cloudinary.ts
+
+  //npx tsx scripts/cleanup-cloudinary.ts --delete
