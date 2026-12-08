@@ -116,10 +116,6 @@ function firstInstagram(urls: string[]): { url: string; username: string } | nul
 // ---------- endpoint ----------
 
 export async function POST(req: NextRequest) {
-  const apiKey = process.env.LEAD_API_KEY;
-  if (!apiKey || req.headers.get("x-api-key") !== apiKey) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
 
   let input: Partial<LeadInput>;
   try {
