@@ -34,6 +34,24 @@ const APIFY_TOKENS = [
 
 let currentApifyIndex = 0;
 
+// Runs one Apify actor and returns its dataset items. Rotates to the next token when a run fails.
+// (One helper for all three actors: Facebook page, Facebook photos, Instagram.)
+async function runApify(actorId: string, input: Record<string, unknown>): Promise<any[]> {
+  let attempts = 0;
+  while (attempts < APIFY_TOKENS.length) {
+    try {
+      const apifyClient = new ApifyClient({ token: APIFY_TOKENS[currentApifyIndex] });
+      const run = await apifyClient.actor(actorId).call(input);
+      const { items } = await apifyClient.dataset(run.defaultDatasetId).listItems();
+      return items ? items : [];
+    } catch (err: any) {
+      currentApifyIndex = (currentApifyIndex + 1) % APIFY_TOKENS.length;
+      attempts++;
+    }
+  }
+  return [];
+}
+
 const BANNED_KEYWORDS = [
   'facebook', 'instagram', 'twitter', 'linkedin', 'tiktok', 'youtube', 'pinterest',
   'google', 'placeholder', 'spinner', 'flag',
@@ -45,6 +63,28 @@ const SOCIAL_HOSTS = [
   'facebook.com', 'fb.com', 'instagram.com', 'twitter.com', 'x.com', 'linkedin.com',
   'tiktok.com', 'youtube.com', 'youtu.be', 'pinterest.com', 'yelp.com',
   'wa.me', 'whatsapp.com', 'snapchat.com', 'threads.net', 'google.com', 'goo.gl',
+];
+
+// "Websites" that are really a booking page / link-in-bio page. Their logo is the PLATFORM's logo or a generic page,
+// not the business's own site -> skip the website step completely and go straight to Facebook.
+// (e.g. https://booking.moego.pet/ol/book?name=TheMosaicDog). Add more hosts here whenever you meet one.
+const NON_BUSINESS_SITE_HOSTS = [
+  'moego.pet', 'fresha.com', 'vagaro.com', 'booksy.com', 'schedulicity.com',
+  'calendly.com', 'acuityscheduling.com', 'setmore.com', 'squareup.com',
+  'linktr.ee', 'linkin.bio', 'beacons.ai',
+];
+
+// If a dead domain redirects to one of these, it is a parked / for-sale page -> treat the website as NOT working
+const PARKED_HOSTS = [
+  'godaddy.com', 'sedo.com', 'sedoparking.com', 'hugedomains.com', 'dan.com',
+  'afternic.com', 'bodis.com', 'parkingcrew.net',
+];
+
+// Visible page text (title + body, scripts removed) that means "this website is not working / expired / parked"
+const DEAD_SITE_PHRASES = [
+  'dns_probe_finished_nxdomain', 'page not found', '404 not found', 'domain expired',
+  'this domain has expired', 'domain is for sale', 'buy this domain', 'domain parking',
+  'account suspended', 'this site can’t be reached', "this site can't be reached",
 ];
 
 // ---------------------------------------------------------
@@ -81,10 +121,14 @@ function hostOf(url: string): string {
   }
 }
 
-function isSocialUrl(url: string): boolean {
+function hostInList(url: string, list: string[]): boolean {
   const h = hostOf(url);
   if (h === '') return false;
-  return SOCIAL_HOSTS.some((s) => h === s || h.endsWith('.' + s));
+  return list.some((s) => h === s || h.endsWith('.' + s));
+}
+
+function isSocialUrl(url: string): boolean {
+  return hostInList(url, SOCIAL_HOSTS);
 }
 
 function hasBannedWord(text: string): boolean {
@@ -162,28 +206,48 @@ function ldImageUrl(v: any): string {
 
 // ---------------------------------------------------------
 // LOGO IMAGE PIPELINE
-//   normalize -> REMOVE BACKGROUND -> count colors (max 5) -> trim -> square / landscape canvas
-// Same pipeline for Website, Facebook profile, Facebook cover and Instagram.
+//   normalize -> REMOVE BACKGROUND (only if the whole border + all 4 corners are one color)
+//   -> crop empty space -> count colors (max 5) -> square / landscape canvas
+// Same pipeline for Website, Facebook profile, Facebook cover, Facebook photos and Instagram.
+// An image that is NOT a logo (a photo) is never skipped on social media: it is made round and used (see makeRounded).
 // ---------------------------------------------------------
 
-// ---- color rule: MORE than MAX_LOGO_COLORS distinct colors = photo, not a logo -> skip ----
+// ---- color rule: MORE than MAX_LOGO_COLORS distinct colors = photo, not a logo ----
 const MAX_LOGO_COLORS = 5;
+const LOGO_CLOSE_MAX_COLORS = 8;  // Facebook photo search: up to 8 colors counts as "close to a logo" when no real logo exists
 const MIN_COLOR_SHARE = 0.02;     // a color only counts if it covers >= 2% of the visible pixels
 const COLOR_MERGE_DISTANCE = 60;  // two shades closer than this (RGB distance) are the SAME color
 
+// ---- black & white rule (website logos only) ----
+const BW_SATURATION_MAX = 40;     // a pixel whose (max channel - min channel) is below this is black / white / grey
+const BW_MAX_SHARE = 0.9;         // >= 90% black/white/grey pixels = "a lot of black and white" -> skip, use Facebook instead
+const KEEP_BW_LOGO_AS_LAST_RESORT = true; // if Facebook AND Instagram give nothing, still use the skipped black & white website logo
+
+// ---- Square Online sites (*.square.site / editmysite.com) ----
+const SQUARE_SITE_MIN_COLORS = 3; // Square Online logo with fewer colors than this (= only 1 or 2 colors) is skipped
+
 // ---- background removal ----
 const BG_BORDER_MATCH = 0.8;      // >= 80% of the image border must be one color to call it a solid background
+const BG_CORNER_SIZE = 0.03;      // each of the 4 corners (3% of the image size) must ALSO be that same color
 const BG_MATCH_DIST = 40;         // RGB distance for "this pixel is background"
 const BG_ALPHA_FLOOR = 0.1;       // below 10% ink the pixel is haze / watermark / JPEG noise -> fully transparent
 const BG_SOLID_ALPHA = 0.92;      // above 92% ink the pixel is solid ink -> fully opaque
 const BG_FIT_TOLERANCE = 28;      // how far a pixel may sit from the "background -> ink" line and still be an anti-aliased edge
+
+// ---- round avatar (Facebook / Instagram picture that is NOT a logo) ----
+const PROFILE_ROUNDNESS = 0.5;    // 0.5 = perfect circle. Use e.g. 0.2 for a rounded square instead.
 
 // ---- output shape (never portrait / "mobile" shaped) ----
 const OUTPUT_MAX_SIDE = 1000;     // longest side in px
 const OUTPUT_PADDING = 0.06;      // empty space around the logo (6% of its longest side)
 const OUTPUT_MAX_RATIO = 3;       // width:height is between 1:1 (square) and 3:1 (wide). Set to 1 to force a perfect square.
 
+type LogoType = 'transparent' | 'bg_removed' | 'kept' | 'rounded';
 type ColorCluster = { r: number; g: number; b: number; n: number };
+type PreparedLogo = { buffer: Buffer; type: LogoType; colorCount: number; bwShare: number };
+type PrepareResult =
+  | { ok: true; logo: PreparedLogo }
+  | { ok: false; reason: string };
 
 // Groups the visible pixels of an RGBA buffer into distinct colors (most common first)
 function clusterColors(data: Buffer): { clusters: ColorCluster[]; visible: number } {
@@ -236,8 +300,9 @@ function clusterColors(data: Buffer): { clusters: ColorCluster[]; visible: numbe
   return { clusters, visible };
 }
 
-// Number of distinct colors. Transparent pixels are ignored, so run it AFTER the background was removed.
-async function countDistinctColors(buffer: Buffer): Promise<number> {
+// Number of distinct colors + how much of the logo is black / white / grey.
+// Transparent pixels are ignored, so run it AFTER the background was removed.
+async function analyzeColors(buffer: Buffer): Promise<{ colorCount: number; bwShare: number }> {
   try {
     const data = await sharp(buffer)
       .resize({ width: 160, height: 160, fit: 'inside', kernel: 'nearest', withoutEnlargement: true })
@@ -245,16 +310,29 @@ async function countDistinctColors(buffer: Buffer): Promise<number> {
       .raw()
       .toBuffer();
     const { clusters, visible } = clusterColors(data);
-    if (visible === 0) return Number.POSITIVE_INFINITY; // nothing visible = not a usable logo
-    return clusters.filter((c) => c.n / visible >= MIN_COLOR_SHARE).length;
+    if (visible === 0) return { colorCount: Number.POSITIVE_INFINITY, bwShare: 0 }; // nothing visible = not a usable logo
+
+    let grey = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < 128) continue;
+      const mx = Math.max(data[i], data[i + 1], data[i + 2]);
+      const mn = Math.min(data[i], data[i + 1], data[i + 2]);
+      if (mx - mn < BW_SATURATION_MAX) grey++;
+    }
+
+    return {
+      colorCount: clusters.filter((c) => c.n / visible >= MIN_COLOR_SHARE).length,
+      bwShare: grey / visible,
+    };
   } catch {
-    return 0; // if we cannot measure, do not block the image
+    return { colorCount: 0, bwShare: 0 }; // if we cannot measure, do not block the image
   }
 }
 
 // ---------------------------------------------------------
 // BACKGROUND REMOVAL
-// Works for any solid light (white / cream / grey) or dark (black) background:
+// Only runs when the WHOLE border is one color AND all 4 corners are that same color.
+// Anything else (busy background, photo, gradient) is left untouched.
 //  1. find the background color from the image border
 //  2. learn the logo's real ink colors (palette)
 //  3. every pixel is either background (-> transparent), solid ink (-> opaque), or an anti-aliased edge between
@@ -319,6 +397,29 @@ async function removeBackground(buffer: Buffer): Promise<{ buffer: Buffer; type:
       if (dr * dr + dg * dg + db * db <= matchD2) matching++;
     }
     if (matching / ring.length < BG_BORDER_MATCH) return { buffer, type: 'kept' };   // busy / gradient background
+
+    // all 4 CORNERS must be that same color too (a photo that only has a plain frame is not a logo on a solid background)
+    const cs = Math.max(3, Math.round(Math.min(w, h) * BG_CORNER_SIZE));
+    const corners = [[0, 0], [w - cs, 0], [0, h - cs], [w - cs, h - cs]];
+    for (let c = 0; c < corners.length; c++) {
+      let sr = 0;
+      let sg = 0;
+      let sb = 0;
+      let cnt = 0;
+      for (let y = corners[c][1]; y < corners[c][1] + cs; y++) {
+        for (let x = corners[c][0]; x < corners[c][0] + cs; x++) {
+          const o = (y * w + x) * 4;
+          sr += data[o];
+          sg += data[o + 1];
+          sb += data[o + 2];
+          cnt++;
+        }
+      }
+      const dr = sr / cnt - bg[0];
+      const dg = sg / cnt - bg[1];
+      const db = sb / cnt - bg[2];
+      if (dr * dr + dg * dg + db * db > matchD2) return { buffer, type: 'kept' };
+    }
 
     // only light or dark backgrounds are removed. A mid-tone brand color is part of the design (badge logo) -> keep
     const isLight = Math.min(bg[0], bg[1], bg[2]) >= 190;
@@ -397,6 +498,24 @@ async function removeBackground(buffer: Buffer): Promise<{ buffer: Buffer; type:
 }
 
 // ---------------------------------------------------------
+// CROP EMPTY SPACE (solid-color margin)
+// For images whose background was NOT removed (e.g. a logo on a brand-color square with a big empty margin):
+// cut the margin that is exactly the corner color. Never crops below 60px, so the logo itself is never cut.
+// ---------------------------------------------------------
+async function trimSolidMargin(buffer: Buffer): Promise<Buffer> {
+  try {
+    const trimmed = await sharp(buffer).trim({ threshold: 12 }).png().toBuffer();
+    const meta = await sharp(trimmed).metadata();
+    const w = meta.width ? meta.width : 0;
+    const h = meta.height ? meta.height : 0;
+    if (w < 60 || h < 60) return buffer;
+    return trimmed;
+  } catch {
+    return buffer;
+  }
+}
+
+// ---------------------------------------------------------
 // TRIM + SQUARE / LANDSCAPE CANVAS
 // Crops the empty transparent space, adds an even margin, then centers the logo on a transparent canvas that is
 // square or landscape (never portrait), capped at OUTPUT_MAX_SIDE.
@@ -449,32 +568,62 @@ async function trimAndPad(buffer: Buffer): Promise<Buffer | null> {
   }
 }
 
-// download -> normalize -> remove background -> color rule -> trim/pad.  Returns null when the image must be skipped.
-async function prepareLogo(
-  raw: Buffer,
-  minShortSide: number,
-  label: string
-): Promise<{ buffer: Buffer; type: 'transparent' | 'bg_removed' | 'kept'; colorCount: number } | null> {
+// ---------------------------------------------------------
+// ROUND AVATAR
+// A Facebook / Instagram picture that is NOT a logo (a photo of a dog, a person, a shop front...) is not thrown away:
+// it is center-cropped to a square and the corners are cut away (circle), like the avatar on the platform itself.
+// Backgrounds are NOT removed and nothing is trimmed here, because it is a photo.
+// ---------------------------------------------------------
+async function makeRounded(normalized: Buffer): Promise<Buffer | null> {
+  try {
+    const meta = await sharp(normalized).metadata();
+    const w = meta.width ? meta.width : 0;
+    const h = meta.height ? meta.height : 0;
+    if (w === 0 || h === 0) return null;
+
+    const side = Math.min(w, h, OUTPUT_MAX_SIDE);
+    const radius = Math.round(side * PROFILE_ROUNDNESS);
+    const mask = Buffer.from(
+      `<svg width="${side}" height="${side}" xmlns="http://www.w3.org/2000/svg"><rect x="0" y="0" width="${side}" height="${side}" rx="${radius}" ry="${radius}" fill="#fff"/></svg>`
+    );
+
+    return await sharp(normalized)
+      .resize({ width: side, height: side, fit: 'cover', position: 'centre' })
+      .ensureAlpha()
+      .composite([{ input: mask, blend: 'dest-in' }])
+      .png()
+      .toBuffer();
+  } catch {
+    return null;
+  }
+}
+
+async function roundedAvatar(raw: Buffer): Promise<PreparedLogo | null> {
+  const normalized = await normalizeLogoBuffer(raw, 100);
+  if (!normalized) return null;
+  const buffer = await makeRounded(normalized);
+  if (!buffer) return null;
+  const { colorCount, bwShare } = await analyzeColors(buffer);
+  return { buffer, type: 'rounded', colorCount, bwShare };
+}
+
+// download -> normalize -> remove background -> crop empty space -> color rule -> trim/pad.
+// Returns { ok: false } when the image is not a logo (too small, too many colors, empty after background removal).
+// It does NOT apply the website-only rules (black & white, Square site): the caller decides with logo.bwShare / logo.colorCount.
+async function prepareLogo(raw: Buffer, minShortSide: number, maxColors: number = MAX_LOGO_COLORS): Promise<PrepareResult> {
   const normalized = await normalizeLogoBuffer(raw, minShortSide);
-  if (!normalized) {
-    console.log(`[logo] ${label}: skipped (too small / wrong shape)`);
-    return null;
-  }
+  if (!normalized) return { ok: false, reason: 'too small / wrong shape' };
 
-  const { buffer: noBg, type } = await removeBackground(normalized);
+  const bgResult = await removeBackground(normalized);
+  let work = bgResult.buffer;
+  if (bgResult.type === 'kept') work = await trimSolidMargin(work);
 
-  const colorCount = await countDistinctColors(noBg);
-  if (colorCount > MAX_LOGO_COLORS) {
-    console.log(`[logo] ${label}: skipped (${colorCount} colors > ${MAX_LOGO_COLORS})`);
-    return null;
-  }
+  const { colorCount, bwShare } = await analyzeColors(work);
+  if (colorCount > maxColors) return { ok: false, reason: `${colorCount} colors > ${maxColors}` };
 
-  const finalBuffer = await trimAndPad(noBg);
-  if (!finalBuffer) {
-    console.log(`[logo] ${label}: skipped (nothing left after background removal)`);
-    return null;
-  }
-  return { buffer: finalBuffer, type, colorCount };
+  const finalBuffer = await trimAndPad(work);
+  if (!finalBuffer) return { ok: false, reason: 'nothing left after background removal' };
+  return { ok: true, logo: { buffer: finalBuffer, type: bgResult.type, colorCount, bwShare } };
 }
 
 // ---------------------------------------------------------
@@ -525,7 +674,7 @@ async function normalizeLogoBuffer(buffer: Buffer, minShortSide: number): Promis
 }
 
 // ---------------------------------------------------------
-// 3. INTELLIGENT WEBSITE SCRAPER (SCORING ENGINE v2)
+// 3. INTELLIGENT WEBSITE SCRAPER (SCORING ENGINE v3)
 // ---------------------------------------------------------
 interface LogoCandidate {
   url: string;
@@ -535,14 +684,24 @@ interface LogoCandidate {
 }
 
 const MIN_CANDIDATE_SCORE = 20;
+// Below this the website result is "confusing" (only a weak guess like og:image / favicon / an image with no logo hints).
+// Weak candidates are NOT tried first: Facebook / Instagram come first, the weak ones are the very last resort.
+const STRONG_CANDIDATE_SCORE = 50;
 const MAX_CANDIDATES_TO_TRY = 4;
 
+function isSquareSite(htmlLower: string, finalHost: string): boolean {
+  if (finalHost === 'square.site' || finalHost.endsWith('.square.site')) return true;
+  return htmlLower.includes('editmysite.com');   // Square Online serves every upload from *.cdnN.editmysite.com (old Weebly sites too)
+}
+
 // Pure function (no network) so it can be unit-tested with saved HTML
-function parseLogoCandidates(html: string, baseUrl: string, domain: string): LogoCandidate[] {
+function parseLogoCandidates(html: string, baseUrl: string, domain: string, isSquare: boolean): LogoCandidate[] {
   const $ = cheerio.load(html);
   const found = new Map<string, LogoCandidate>();
   const ownHosts = [stripWww(domain), hostOf(baseUrl)];
+  const squash = (s: string) => s.replace(/[^a-z0-9]/g, '');
   const brand = stripWww(domain).split('.')[0].toLowerCase();
+  const brandSquashed = squash(brand);   // "the-pampered-paw" -> "thepamperedpaw" (alt text has spaces, domains have hyphens)
 
   const add = (raw: string, score: number, minShortSide: number, reasons: string[]) => {
     const trimmed = raw.trim();
@@ -643,10 +802,15 @@ function parseLogoCandidates(html: string, baseUrl: string, domain: string): Log
     if (srcLower.includes('logo')) bump(20, 'src has "logo"');
     if (parentCls.includes('logo')) bump(30, 'parent link class has "logo"');
     if (parentAria.includes('logo')) bump(20, 'parent aria-label has "logo"');
-    if (brand.length >= 3) {
-      if (alt.includes(brand)) bump(15, 'alt has brand name');
+    if (brandSquashed.length >= 3) {
+      if (squash(alt).includes(brandSquashed)) bump(15, 'alt has brand name');
     }
     if (cls.includes('social')) bump(-40, 'class has "social"');
+
+    // Square Online: the real logo is an upload on the editmysite CDN whose alt text ends with "logo"
+    if (isSquare) {
+      if (alt.includes('logo') && /editmysite\.com\/uploads\//i.test(src)) bump(40, 'square site logo upload');
+    }
 
     // structural signals
     if (isOwnHomeLink(href, ownHosts, baseUrl)) bump(15, 'links to own homepage');
@@ -657,6 +821,7 @@ function parseLogoCandidates(html: string, baseUrl: string, domain: string): Log
 
     // declared size signals
     let w = 0;
+    let wFromQuery = false;
     const wAttr = str($img.attr('width'));
     if (wAttr !== '' && !wAttr.includes('%')) {
       const p = parseInt(wAttr, 10);
@@ -665,8 +830,12 @@ function parseLogoCandidates(html: string, baseUrl: string, domain: string): Log
     if (w === 0) {
       const mWix = src.match(/[,/]w_(\d+)/);
       const mQuery = src.match(/[?&]w(?:idth)?=(\d+)/);
-      if (mWix) w = parseInt(mWix[1], 10);
-      else if (mQuery) w = parseInt(mQuery[1], 10);
+      if (mWix) {
+        w = parseInt(mWix[1], 10);
+      } else if (mQuery) {
+        w = parseInt(mQuery[1], 10);
+        wFromQuery = true;   // "?width=2400" is a REQUESTED resize (Square, Shopify, WordPress), not a hero image
+      }
     }
     let h = 0;
     const hAttr = str($img.attr('height'));
@@ -679,7 +848,7 @@ function parseLogoCandidates(html: string, baseUrl: string, domain: string): Log
     if (h > 0 && h < 30) bump(-100, `tiny height ${h}px`);
     if (w >= 150) bump(10, 'width >= 150');
     if (w >= 300) bump(20, 'width >= 300');
-    if (w > 1400) bump(-25, 'hero-sized');
+    if (w > 1400 && !wFromQuery) bump(-25, 'hero-sized');
     if (w > 0 && h > 0) {
       const ratio = w / h;
       if (ratio > 8 || ratio < 0.15) bump(-30, 'odd aspect ratio');
@@ -697,10 +866,13 @@ function parseLogoCandidates(html: string, baseUrl: string, domain: string): Log
   });
 
   // ---- Strategy D: meta + icon fallbacks (lower scores, stricter size checks after download)
-  const og = str($('meta[property="og:image"]').attr('content'));
-  if (og !== '') add(og, 22, 200, ['og:image +22']);
-  const tw = str($('meta[name="twitter:image"]').attr('content'));
-  if (tw !== '') add(tw, 20, 200, ['twitter:image +20']);
+  // Square Online: og:image / twitter:image is the wide "share" banner with the business name written on it -> never a logo
+  if (!isSquare) {
+    const og = str($('meta[property="og:image"]').attr('content'));
+    if (og !== '') add(og, 22, 200, ['og:image +22']);
+    const tw = str($('meta[name="twitter:image"]').attr('content'));
+    if (tw !== '') add(tw, 20, 200, ['twitter:image +20']);
+  }
   $('link[rel~="apple-touch-icon"], link[rel~="apple-touch-icon-precomposed"]').each((_, el) => {
     const v = str($(el).attr('href'));
     if (v !== '') add(v, 18, 120, ['apple-touch-icon +18']);
@@ -713,13 +885,37 @@ function parseLogoCandidates(html: string, baseUrl: string, domain: string): Log
   return Array.from(found.values()).sort((a, b) => b.score - a.score);
 }
 
-async function extractLogoCandidates(websiteUrl: string, domain: string): Promise<{ candidates: LogoCandidate[]; pageUrl: string }> {
+// Returns the first dead / parked phrase found in the VISIBLE text (scripts and styles are removed first,
+// so a "page not found" string inside a JavaScript bundle can not mark a working site as dead).
+function findDeadPhrase(html: string): string {
   try {
-    let secureUrl = websiteUrl;
-    if (!websiteUrl.startsWith('http')) {
-      secureUrl = `https://${websiteUrl}`;
+    const $ = cheerio.load(html);
+    $('script, style, noscript, template').remove();
+    const text = (str($('title').text()) + ' ' + str($('body').text())).toLowerCase();
+    for (let i = 0; i < DEAD_SITE_PHRASES.length; i++) {
+      if (text.includes(DEAD_SITE_PHRASES[i])) return DEAD_SITE_PHRASES[i];
     }
+  } catch {
+    // ignore parse errors
+  }
+  return '';
+}
 
+interface SiteResult {
+  candidates: LogoCandidate[];
+  pageUrl: string;
+  isSquare: boolean;
+  dead: string;      // "" = website works, otherwise the reason it is NOT working (then we use Facebook)
+}
+
+async function extractLogoCandidates(websiteUrl: string, domain: string): Promise<SiteResult> {
+  let secureUrl = websiteUrl;
+  if (!websiteUrl.startsWith('http')) {
+    secureUrl = `https://${websiteUrl}`;
+  }
+  const dead = (why: string): SiteResult => ({ candidates: [], pageUrl: secureUrl, isSquare: false, dead: why });
+
+  try {
     const response = await fetch(secureUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
@@ -728,23 +924,25 @@ async function extractLogoCandidates(websiteUrl: string, domain: string): Promis
       signal: AbortSignal.timeout(10000)
     });
 
-    if (!response.ok) return { candidates: [], pageUrl: secureUrl };
-    if (response.status >= 400) return { candidates: [], pageUrl: secureUrl };
-
-    const html = await response.text();
-    const htmlLower = html.toLowerCase();
-
-    if (htmlLower.includes("dns_probe_finished_nxdomain")) return { candidates: [], pageUrl: secureUrl };
-    if (htmlLower.includes("page not found")) return { candidates: [], pageUrl: secureUrl };
-    if (htmlLower.includes("404 not found")) return { candidates: [], pageUrl: secureUrl };
-    if (htmlLower.includes("domain expired")) return { candidates: [], pageUrl: secureUrl };
+    if (!response.ok) return dead(`HTTP ${response.status}`);
 
     // response.url = final URL after redirects (http -> https, non-www -> www, etc.)
     const finalUrl = response.url ? response.url : secureUrl;
-    return { candidates: parseLogoCandidates(html, finalUrl, domain), pageUrl: finalUrl };
+    if (isSocialUrl(finalUrl)) return dead('redirects to a social media page');
+    if (hostInList(finalUrl, PARKED_HOSTS)) return dead('redirects to a parked / for-sale page');
+    if (hostInList(finalUrl, NON_BUSINESS_SITE_HOSTS)) return dead('redirects to a booking / link-in-bio platform');
 
-  } catch (err) {
-    return { candidates: [], pageUrl: websiteUrl };
+    const html = await response.text();
+    const phrase = findDeadPhrase(html);
+    if (phrase !== '') return dead(`page says "${phrase}"`);
+
+    const isSquare = isSquareSite(html.toLowerCase(), hostOf(finalUrl));
+    return { candidates: parseLogoCandidates(html, finalUrl, domain, isSquare), pageUrl: finalUrl, isSquare, dead: '' };
+
+  } catch (err: any) {
+    // DNS failure (domain expired / typo like ".ne"), timeout, SSL error ...
+    const code = err && err.cause && err.cause.code ? err.cause.code : (err && err.name ? err.name : 'error');
+    return dead(`could not load (${code})`);
   }
 }
 
@@ -844,38 +1042,24 @@ async function assignFacebookImages(
 // One Apify run -> returns BOTH images (so the cover photo costs nothing extra)
 async function scrapeFacebookImages(fbRawUrl: string): Promise<{ profile: Buffer | null; cover: Buffer | null }> {
   const cleanFbUrl = cleanFacebookUrl(fbRawUrl);
-  let attempts = 0;
   let profileUrl = "";
   let coverUrl = "";
 
-  while (attempts < APIFY_TOKENS.length) {
-    try {
-      const apifyClient = new ApifyClient({ token: APIFY_TOKENS[currentApifyIndex] });
-      const run = await apifyClient.actor("apify/facebook-pages-scraper").call({ startUrls: [{ url: cleanFbUrl }], maxPosts: 0 });
-      const { items } = await apifyClient.dataset(run.defaultDatasetId).listItems();
+  const items = await runApify('apify/facebook-pages-scraper', { startUrls: [{ url: cleanFbUrl }], maxPosts: 0 });
+  if (items[0]) {
+    const data = items[0] as any;
 
-      if (items) {
-        if (items[0]) {
-          const data = items[0] as any;
+    profileUrl =
+      pickUrl(data.profilePictureUrl) ||
+      pickUrl(data.profilePicture) ||
+      pickUrl(data.profilePic) ||
+      pickUrl(data.avatar);
 
-          profileUrl =
-            pickUrl(data.profilePictureUrl) ||
-            pickUrl(data.profilePicture) ||
-            pickUrl(data.profilePic) ||
-            pickUrl(data.avatar);
-
-          coverUrl =
-            pickUrl(data.coverPhotoUrl) ||
-            pickUrl(data.coverPhoto) ||
-            pickUrl(data.coverImage) ||
-            pickUrl(data.cover);
-        }
-      }
-      break;
-    } catch (err: any) {
-      currentApifyIndex = (currentApifyIndex + 1) % APIFY_TOKENS.length;
-      attempts++;
-    }
+    coverUrl =
+      pickUrl(data.coverPhotoUrl) ||
+      pickUrl(data.coverPhoto) ||
+      pickUrl(data.coverImage) ||
+      pickUrl(data.cover);
   }
 
   let fromProfileField: Buffer | null = null;
@@ -898,7 +1082,72 @@ async function scrapeFacebookImages(fbRawUrl: string): Promise<{ profile: Buffer
 }
 
 // ---------------------------------------------------------
-// 4b. INSTAGRAM SCRAPER (fallback after Website + Facebook profile + Facebook cover)
+// 4a. FACEBOOK PHOTOS (…/photos_by) -> look for the real logo among the page's own photos
+// ---------------------------------------------------------
+const FB_PHOTOS_TO_CHECK = 12;
+
+function facebookPhotosByUrl(cleanFbUrl: string): string {
+  if (cleanFbUrl.includes('profile.php')) return `${cleanFbUrl}&sk=photos_by`;   // facebook.com/profile.php?id=123&sk=photos_by
+  return `${cleanFbUrl.replace(/\/+$/, '')}/photos_by`;                           // facebook.com/petgroomingbyrobbin/photos_by
+}
+
+// One Apify run (apify/facebook-photos-scraper) -> downloads the first FB_PHOTOS_TO_CHECK photos
+async function scrapeFacebookPhotos(fbRawUrl: string): Promise<Buffer[]> {
+  const cleanFbUrl = cleanFacebookUrl(fbRawUrl);
+  if (cleanFbUrl === '' || cleanFbUrl === 'https://www.facebook.com/') return [];
+
+  const items = await runApify('apify/facebook-photos-scraper', {
+    startUrls: [{ url: facebookPhotosByUrl(cleanFbUrl) }],
+    resultsLimit: FB_PHOTOS_TO_CHECK,
+  });
+
+  const urls: string[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i] as any;
+    // official actor returns the full size file in "image"; other actors use imageUrl / thumbnail
+    const u = pickUrl(it.image) || pickUrl(it.imageUrl) || pickUrl(it.thumbnail);
+    if (u !== '' && !urls.includes(u)) urls.push(u);
+    if (urls.length >= FB_PHOTOS_TO_CHECK) break;
+  }
+
+  const downloaded = await Promise.all(urls.map((u) => downloadImage(u, 'https://www.facebook.com/')));
+  return downloaded.filter((b): b is Buffer => b !== null);
+}
+
+// Runs every photo through the logo pipeline.
+//   strict = a real logo (<= 5 colors, clean solid background removed or already transparent)
+//   close  = the closest thing to a logo (<= 8 colors) - only used when NO strict logo exists anywhere
+async function findLogoInPhotos(photos: Buffer[]): Promise<{ strict: PreparedLogo | null; close: PreparedLogo | null }> {
+  let strict: PreparedLogo | null = null;
+  let close: PreparedLogo | null = null;
+  let strictRank = Number.NEGATIVE_INFINITY;
+  let closeRank = Number.NEGATIVE_INFINITY;
+
+  for (let i = 0; i < photos.length; i++) {
+    const res = await prepareLogo(photos[i], 100, LOGO_CLOSE_MAX_COLORS);
+    if (!res.ok) continue;
+    const logo = res.logo;
+
+    // fewer colors = more logo-like; a removed / transparent background is a strong logo signal
+    const rank = (100 - logo.colorCount * 10) + (logo.type !== 'kept' ? 15 : 0);
+    // a photo whose background could NOT be removed only counts as a real logo when it is very flat (<= 3 colors)
+    const isStrict = logo.colorCount <= MAX_LOGO_COLORS && (logo.type !== 'kept' || logo.colorCount <= 3);
+
+    if (isStrict) {
+      if (rank > strictRank) {
+        strict = logo;
+        strictRank = rank;
+      }
+    } else if (rank > closeRank) {
+      close = logo;
+      closeRank = rank;
+    }
+  }
+  return { strict, close };
+}
+
+// ---------------------------------------------------------
+// 4b. INSTAGRAM SCRAPER (fallback after Website + Facebook)
 // ---------------------------------------------------------
 // First path segments on instagram.com that are NOT a profile (posts, reels, explore, etc.)
 const INSTAGRAM_NON_PROFILE_PATHS = [
@@ -960,32 +1209,18 @@ async function scrapeInstagramPic(igRawUrl: string): Promise<Buffer | null> {
   const username = extractInstagramUsername(igRawUrl);
   if (username === '') return null;
 
-  let attempts = 0;
   let rawImageUrl = "";
 
-  while (attempts < APIFY_TOKENS.length) {
-    try {
-      const apifyClient = new ApifyClient({ token: APIFY_TOKENS[currentApifyIndex] });
-      const run = await apifyClient.actor("apify/instagram-profile-scraper").call({ usernames: [username] });
-      const { items } = await apifyClient.dataset(run.defaultDatasetId).listItems();
-
-      if (items) {
-        if (items[0]) {
-          const data = items[0] as any;
-          // HD first, then the normal size. (Different Instagram actors spell it profilePicUrlHD / profilePicUrlHd)
-          if (str(data.profilePicUrlHD) !== '') {
-            rawImageUrl = data.profilePicUrlHD;
-          } else if (str(data.profilePicUrlHd) !== '') {
-            rawImageUrl = data.profilePicUrlHd;
-          } else if (str(data.profilePicUrl) !== '') {
-            rawImageUrl = data.profilePicUrl;
-          }
-        }
-      }
-      break;
-    } catch (err: any) {
-      currentApifyIndex = (currentApifyIndex + 1) % APIFY_TOKENS.length;
-      attempts++;
+  const items = await runApify('apify/instagram-profile-scraper', { usernames: [username] });
+  if (items[0]) {
+    const data = items[0] as any;
+    // HD first, then the normal size. (Different Instagram actors spell it profilePicUrlHD / profilePicUrlHd)
+    if (str(data.profilePicUrlHD) !== '') {
+      rawImageUrl = data.profilePicUrlHD;
+    } else if (str(data.profilePicUrlHd) !== '') {
+      rawImageUrl = data.profilePicUrlHd;
+    } else if (str(data.profilePicUrl) !== '') {
+      rawImageUrl = data.profilePicUrl;
     }
   }
 
@@ -1049,8 +1284,17 @@ function isBadColors(p: string | null, s: string | null, t: string | null): bool
 
 // ---------------------------------------------------------
 // MAIN API ENDPOINT
-// Order: 1) Website  ->  2) Facebook profile  ->  3) Facebook cover  ->  4) Instagram profile
-// Every source goes through the same pipeline: background removal -> max 5 colors -> trim -> square/landscape canvas.
+//
+// 1) Website (only a CONFIDENT logo; booking pages, dead / expired domains and "confusing" pages are skipped)
+// 2) Facebook profile picture (real logo)
+// 3) Facebook /photos_by -> real logo among the page's photos
+// 4) Facebook cover photo (real logo)
+// 5) Instagram profile picture (real logo)
+// 6) Last resorts, in this order:
+//      closest-to-a-logo Facebook photo -> Facebook profile as ROUND avatar -> Instagram profile as ROUND avatar
+//      -> black & white website logo -> weak website guess (og:image / favicon)
+// Every source goes through the same pipeline: background removal (only when border + 4 corners are one color)
+// -> crop empty space -> max 5 colors -> square/landscape canvas.
 // ---------------------------------------------------------
 export async function POST(req: Request) {
   try {
@@ -1070,111 +1314,210 @@ export async function POST(req: Request) {
     if (!igUrl) igUrl = lead.aiinstagramurl;
     if (!igUrl) igUrl = lead["extracted instagram"];
 
-    let finalCloudinaryData: any = null;
-    let finalType = 'none';
-    let source = 'none';
-    let logoSourceUrl = '';
-    let matchReasons: string[] = [];
-    let finalColorCount = 0;
-
-    // Returns null (and uploads NOTHING) when the image is skipped (too small, more than 5 colors, empty after bg removal)
-    const processAndUpload = async (raw: Buffer, minShortSide: number, label: string) => {
-      const prepared = await prepareLogo(raw, minShortSide, label);
-      if (!prepared) return null;
-      const cData = await uploadToCloudinary(prepared.buffer, `logo_${Date.now()}`);
-      return { cData, type: prepared.type, colorCount: prepared.colorCount };
+    // Every skip decision is collected here and returned as "notes" (and logged) so you can see WHY a source was not used
+    const notes: string[] = [];
+    const note = (msg: string) => {
+      notes.push(msg);
+      console.log(`[logo] ${msg}`);
     };
 
-    // 1. WEBSITE (best candidates first)
-    if (typeof websiteUrl === 'string') {
-      if (websiteUrl.trim() !== '') {
-        try {
-          let secureDomain = websiteUrl.trim();
-          if (!secureDomain.startsWith('http')) secureDomain = `https://${secureDomain}`;
-          const urlObj = new URL(secureDomain);
-          let domain = urlObj.hostname;
-          if (domain.startsWith('www.')) domain = domain.substring(4);
+    type Found = {
+      cData: any;
+      type: LogoType;
+      colorCount: number;
+      source: string;
+      logoSourceUrl: string;
+      matchReasons: string[];
+    };
+    let found = null as Found | null;
 
-          const { candidates, pageUrl } = await extractLogoCandidates(websiteUrl.trim(), domain);
-          const toTry = candidates.slice(0, MAX_CANDIDATES_TO_TRY);
+    const upload = async (logo: PreparedLogo, source: string, logoSourceUrl: string, matchReasons: string[]): Promise<Found> => {
+      const cData = await uploadToCloudinary(logo.buffer, `logo_${Date.now()}`);
+      return { cData, type: logo.type, colorCount: logo.colorCount, source, logoSourceUrl, matchReasons };
+    };
 
-          for (let i = 0; i < toTry.length; i++) {
-            const cand = toTry[i];
-            const raw = await downloadImage(cand.url, pageUrl);
-            if (!raw) continue;
+    // ------------------------------------------------------------------
+    // 1. WEBSITE
+    // ------------------------------------------------------------------
+    let siteIsSquare = false;
+    let siteWeak: LogoCandidate[] = [];
+    let siteBw: { cand: LogoCandidate; logo: PreparedLogo }[] = [];   // black & white logos, kept as a last resort
+    let sitePageUrl = '';
 
-            const result = await processAndUpload(raw, cand.minShortSide, `website candidate ${i + 1}`);
-            if (!result) continue;     // icon / more than 5 colors -> try next candidate
+    if (typeof websiteUrl === 'string' && websiteUrl.trim() !== '') {
+      try {
+        let secureDomain = websiteUrl.trim();
+        if (!secureDomain.startsWith('http')) secureDomain = `https://${secureDomain}`;
+        const urlObj = new URL(secureDomain);
+        let domain = urlObj.hostname;
+        if (domain.startsWith('www.')) domain = domain.substring(4);
 
-            if (isBadColors(result.cData.colors.primary, result.cData.colors.secondary, result.cData.colors.tertiary)) {
-              continue;
-            }
+        if (isSocialUrl(secureDomain)) {
+          note(`website: ${domain} is a social media link, not the business's site -> skipped`);
+        } else if (hostInList(secureDomain, NON_BUSINESS_SITE_HOSTS)) {
+          note(`website: ${domain} is a booking / link-in-bio platform -> skipped`);
+        } else {
+          const site = await extractLogoCandidates(websiteUrl.trim(), domain);
+          sitePageUrl = site.pageUrl;
+          siteIsSquare = site.isSquare;
 
-            finalCloudinaryData = result.cData;
-            source = 'website';
-            finalType = result.type;
-            finalColorCount = result.colorCount;
-            logoSourceUrl = cand.url;
-            matchReasons = cand.reasons;
-            break;
-          }
-        } catch (siteErr) {
-          console.error("Website logo extraction failed:", siteErr);
-        }
-      }
-    }
+          if (site.dead !== '') {
+            note(`website: not working (${site.dead}) -> using Facebook / Instagram`);
+          } else {
+            const strong = site.candidates.filter((c) => c.score >= STRONG_CANDIDATE_SCORE);
+            siteWeak = site.candidates.filter((c) => c.score < STRONG_CANDIDATE_SCORE);
+            if (siteIsSquare) note('website: Square Online site (og:image ignored, logos with fewer than 3 colors skipped)');
+            if (strong.length === 0) note('website: no confident logo on the page -> trying Facebook / Instagram first');
 
-    // 2 + 3. FACEBOOK: profile picture first, then cover photo (one Apify run feeds both)
-    if (!finalCloudinaryData) {
-      if (typeof fbUrl === 'string') {
-        if (fbUrl.trim() !== '') {
-          const fb = await scrapeFacebookImages(fbUrl);
+            const toTry = strong.slice(0, MAX_CANDIDATES_TO_TRY);
+            for (let i = 0; i < toTry.length; i++) {
+              const cand = toTry[i];
+              const label = `website candidate ${i + 1}`;
+              const raw = await downloadImage(cand.url, site.pageUrl);
+              if (!raw) continue;
 
-          if (fb.profile) {
-            const result = await processAndUpload(fb.profile, 100, 'facebook profile');
-            if (result) {
-              finalCloudinaryData = result.cData;
-              source = 'facebook';
-              finalType = result.type;
-              finalColorCount = result.colorCount;
-            }
-          }
-
-          if (!finalCloudinaryData) {
-            if (fb.cover) {
-              const result = await processAndUpload(fb.cover, 100, 'facebook cover');
-              if (result) {
-                finalCloudinaryData = result.cData;
-                source = 'facebook_cover';
-                finalType = result.type;
-                finalColorCount = result.colorCount;
+              const prep = await prepareLogo(raw, cand.minShortSide);
+              if (!prep.ok) {
+                note(`${label}: skipped (${prep.reason})`);
+                continue;
               }
+              const logo = prep.logo;
+
+              if (siteIsSquare && logo.colorCount < SQUARE_SITE_MIN_COLORS) {
+                note(`${label}: skipped (Square site logo with only ${logo.colorCount} color${logo.colorCount === 1 ? '' : 's'})`);
+                continue;
+              }
+              if (logo.bwShare >= BW_MAX_SHARE) {
+                note(`${label}: skipped (${Math.round(logo.bwShare * 100)}% black & white)`);
+                siteBw.push({ cand, logo });
+                continue;
+              }
+
+              const up = await upload(logo, 'website', cand.url, cand.reasons);
+              if (isBadColors(up.cData.colors.primary, up.cData.colors.secondary, up.cData.colors.tertiary)) {
+                note(`${label}: skipped (placeholder-like colors)`);
+                continue;
+              }
+              found = up;
+              break;
             }
           }
+        }
+      } catch (siteErr) {
+        console.error("Website logo extraction failed:", siteErr);
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 2 + 3 + 4. FACEBOOK: profile picture -> /photos_by (real logo) -> cover photo
+    // ------------------------------------------------------------------
+    let fbProfile: Buffer | null = null;
+    let fbClose: PreparedLogo | null = null;
+
+    if (!found && typeof fbUrl === 'string' && fbUrl.trim() !== '') {
+      const fb = await scrapeFacebookImages(fbUrl);
+      fbProfile = fb.profile;
+
+      if (fb.profile) {
+        const prep = await prepareLogo(fb.profile, 100);
+        if (prep.ok) {
+          found = await upload(prep.logo, 'facebook', '', []);
+        } else {
+          note(`facebook profile: not a logo (${prep.reason})`);
+        }
+      }
+
+      if (!found) {
+        const photos = await scrapeFacebookPhotos(fbUrl);
+        note(`facebook photos_by: ${photos.length} photo(s) checked`);
+        if (photos.length > 0) {
+          const best = await findLogoInPhotos(photos);
+          if (best.strict) {
+            found = await upload(best.strict, 'facebook_photo', '', []);
+          } else if (best.close) {
+            fbClose = best.close;
+            note('facebook photos_by: no real logo, closest logo-like photo kept as a fallback');
+          } else {
+            note('facebook photos_by: no logo-like photo');
+          }
+        }
+      }
+
+      if (!found && fb.cover) {
+        const prep = await prepareLogo(fb.cover, 100);
+        if (prep.ok) {
+          found = await upload(prep.logo, 'facebook_cover', '', []);
+        } else {
+          note(`facebook cover: not a logo (${prep.reason})`);
         }
       }
     }
 
-    // 4. INSTAGRAM profile picture (only when Website, Facebook profile AND Facebook cover all failed)
-    if (!finalCloudinaryData) {
-      if (typeof igUrl === 'string') {
-        if (igUrl.trim() !== '') {
-          const igBuffer = await scrapeInstagramPic(igUrl);
-          if (igBuffer) {
-            const result = await processAndUpload(igBuffer, 100, 'instagram profile');
-            if (result) {
-              finalCloudinaryData = result.cData;
-              source = 'instagram';
-              finalType = result.type;
-              finalColorCount = result.colorCount;
-            }
-          }
+    // ------------------------------------------------------------------
+    // 5. INSTAGRAM profile picture
+    // ------------------------------------------------------------------
+    let igBuffer: Buffer | null = null;
+
+    if (!found && typeof igUrl === 'string' && igUrl.trim() !== '') {
+      igBuffer = await scrapeInstagramPic(igUrl);
+      if (igBuffer) {
+        const prep = await prepareLogo(igBuffer, 100);
+        if (prep.ok) {
+          found = await upload(prep.logo, 'instagram', '', []);
+        } else {
+          note(`instagram profile: not a logo (${prep.reason})`);
         }
       }
     }
 
-    // 5. NO MORE TEXT LOGO GENERATION! Just skip if nothing is found.
-    if (!finalCloudinaryData) {
+    // ------------------------------------------------------------------
+    // 6. LAST RESORTS (nothing above was a real logo)
+    // ------------------------------------------------------------------
+    if (!found && fbClose) {
+      found = await upload(fbClose, 'facebook_photo_close', '', []);
+    }
+
+    if (!found && fbProfile) {
+      const rounded = await roundedAvatar(fbProfile);
+      if (rounded) {
+        note('facebook profile is a photo, not a logo -> used as a round avatar');
+        found = await upload(rounded, 'facebook_rounded', '', []);
+      }
+    }
+
+    if (!found && igBuffer) {
+      const rounded = await roundedAvatar(igBuffer);
+      if (rounded) {
+        note('instagram profile is a photo, not a logo -> used as a round avatar');
+        found = await upload(rounded, 'instagram_rounded', '', []);
+      }
+    }
+
+    if (!found && KEEP_BW_LOGO_AS_LAST_RESORT && siteBw.length > 0) {
+      const best = siteBw[0];
+      note('no Facebook / Instagram image -> using the black & white website logo after all');
+      found = await upload(best.logo, 'website_bw', best.cand.url, best.cand.reasons);
+    }
+
+    if (!found && siteWeak.length > 0) {
+      const weak = siteWeak.slice(0, MAX_CANDIDATES_TO_TRY);
+      for (let i = 0; i < weak.length; i++) {
+        const cand = weak[i];
+        const raw = await downloadImage(cand.url, sitePageUrl);
+        if (!raw) continue;
+        const prep = await prepareLogo(raw, cand.minShortSide);
+        if (!prep.ok) continue;
+        if (siteIsSquare && prep.logo.colorCount < SQUARE_SITE_MIN_COLORS) continue;
+        const up = await upload(prep.logo, 'website_fallback', cand.url, cand.reasons);
+        if (isBadColors(up.cData.colors.primary, up.cData.colors.secondary, up.cData.colors.tertiary)) continue;
+        found = up;
+        note('weak website guess used as the very last resort');
+        break;
+      }
+    }
+
+    // NO MORE TEXT LOGO GENERATION! Just skip if nothing is found.
+    if (!found) {
       return NextResponse.json({
         success: true,
         sourceUsed: 'none',
@@ -1183,6 +1526,7 @@ export async function POST(req: Request) {
         logoOriginalUrl: '',
         logoSourceUrl: '',
         matchReasons: [],
+        notes: notes,
         colorCount: 0,
         width: 0,
         height: 0,
@@ -1192,16 +1536,19 @@ export async function POST(req: Request) {
 
     return NextResponse.json({
       success: true,
-      sourceUsed: source,                                        // website | facebook | facebook_cover | instagram
-      processingResult: finalType,                               // transparent | bg_removed | kept
-      logoUrl: optimizedDeliveryUrl(finalCloudinaryData.url),   // AVIF/WebP auto-optimized
-      logoOriginalUrl: finalCloudinaryData.url,                  // lossless PNG master (transparent)
-      logoSourceUrl: logoSourceUrl,                              // where on the website it came from
-      matchReasons: matchReasons,                                // why it won (for debugging)
-      colorCount: finalColorCount,                               // distinct colors found (for tuning)
-      width: finalCloudinaryData.width,                          // final canvas size (square or landscape)
-      height: finalCloudinaryData.height,
-      colors: finalCloudinaryData.colors
+      // website | website_bw | website_fallback | facebook | facebook_photo | facebook_photo_close
+      // | facebook_cover | facebook_rounded | instagram | instagram_rounded
+      sourceUsed: found.source,
+      processingResult: found.type,                              // transparent | bg_removed | kept | rounded
+      logoUrl: optimizedDeliveryUrl(found.cData.url),            // AVIF/WebP auto-optimized
+      logoOriginalUrl: found.cData.url,                          // lossless PNG master (transparent)
+      logoSourceUrl: found.logoSourceUrl,                        // where on the website it came from
+      matchReasons: found.matchReasons,                          // why it won (for debugging)
+      notes: notes,                                              // why other sources were skipped (for debugging)
+      colorCount: found.colorCount,                              // distinct colors found (for tuning)
+      width: found.cData.width,                                  // final canvas size (square or landscape)
+      height: found.cData.height,
+      colors: found.cData.colors
     });
 
   } catch (error: any) {
