@@ -11,6 +11,7 @@ type LeadInput = {
   address?: string;
   phone?: string;
   website?: string;
+  facebook?: string;
 };
 
 // ---------- generic extractors (scan the whole result, so renamed fields still work) ----------
@@ -116,7 +117,6 @@ function firstInstagram(urls: string[]): { url: string; username: string } | nul
 // ---------- endpoint ----------
 
 export async function POST(req: NextRequest) {
-
   let input: Partial<LeadInput>;
   try {
     input = await req.json();
@@ -134,7 +134,11 @@ export async function POST(req: NextRequest) {
   const addressQuery = address ?? "";
 
   try {
-    // 1) Website: use the one N8N sent, or look it up from the Google Maps place ID
+    // 1) Facebook: use the one from the sheet if it's valid
+    const fbInput = normalizeUrl(input.facebook);
+    let facebook: string | null = fbInput ? cleanFacebook(fbInput) : null;
+
+    // 2) Website: use the one from the sheet, or look it up from the Google Maps place ID
     let website = normalizeUrl(input.website);
     if (!website) {
       const maps = await runApify("compass/crawler-google-places", {
@@ -146,13 +150,12 @@ export async function POST(req: NextRequest) {
     }
 
     // Some Maps listings put the Facebook page in the website field
-    let facebook: string | null = null;
     if (website && hostOf(website)?.endsWith("facebook.com")) {
-      facebook = cleanFacebook(website);
+      facebook = facebook ?? cleanFacebook(website);
       website = null;
     }
 
-    // 2) In parallel: crawl the website for emails and socials, and search Google for socials
+    // 3) In parallel: crawl the website for emails and socials, and search Google for socials
     const [siteItems, searchItems] = await Promise.all([
       website ? runApify("vdrmota/contact-info-scraper", { startUrls: [{ url: website }] }) : Promise.resolve([]),
       runApify("apify/google-search-scraper", {
@@ -167,7 +170,7 @@ export async function POST(req: NextRequest) {
     facebook = facebook ?? firstFacebook(siteUrls) ?? firstFacebook(searchUrls);
     const ig = firstInstagram(siteUrls) ?? firstInstagram(searchUrls);
 
-    // 3) Email, in priority order: website, then Facebook page, then Instagram business email
+    // 4) Email, in priority order: website, then Facebook page, then Instagram business email
     let email = pickEmail(allEmails(siteItems), website);
     let emailSource: "website" | "facebook" | "instagram" | null = email ? "website" : null;
 
