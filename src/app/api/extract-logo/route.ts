@@ -41,8 +41,8 @@ function initialsAvatar(name: string, bgHex: string) {
 // ---------------------------------------------------------------------------
 export async function POST(req: Request) {
   try {
+    const body = (await req.json()) ?? {};
     const {
-      email,
       aiData,
       realPhotos = [],
       realReviews = [],
@@ -50,13 +50,24 @@ export async function POST(req: Request) {
       lat,
       lng,
       force = false // pass force: true to regenerate even if the lead already has a website
-    } = await req.json();
+    } = body;
 
+    // Accept the email under any name n8n / the sheet might send (sheet columns are "Email" and "FinalEmail")
+    const email = [body.email, body.FinalEmail, body.finalEmail, body.Email, body.leadData?.email]
+      .find((v) => typeof v === "string" && v.includes("@"));
+
+    // receivedKeys shows in n8n's error output, so you can see what the request actually contained
     if (!email) {
-      return NextResponse.json({ success: false, error: "Missing email" }, { status: 400 });
+      return NextResponse.json(
+        { success: false, error: "Missing email", receivedKeys: Object.keys(body) },
+        { status: 400 }
+      );
     }
     if (!aiData || typeof aiData !== "object") {
-      return NextResponse.json({ success: false, error: "Missing aiData" }, { status: 400 });
+      return NextResponse.json(
+        { success: false, error: "Missing aiData", receivedKeys: Object.keys(body) },
+        { status: 400 }
+      );
     }
 
     // -----------------------------------------------------------------------
