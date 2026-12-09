@@ -169,17 +169,48 @@ export async function POST(req: Request) {
       }
     }
 
-    // Already generated -> return the existing site unless force is true
-    if (dbData.websiteSlug && !force) {
+    // -----------------------------------------------------------------------
+    // 1b. Logo + palette. Priority:
+    //     1) logoUrl from the sheet row (n8n)  2) logoUrl already in Firestore  3) dummy logo
+    //     The colors always come from the same source as the logo.
+    // -----------------------------------------------------------------------
+    const sheetLogo = isUsableLogo(sheet.logoUrl) ? sheet.logoUrl.trim() : null;
+    const firestoreLogo = isUsableLogo(lead.data.logoUrl) ? String(lead.data.logoUrl).trim() : null;
+
+    const hasLogo = Boolean(sheetLogo || firestoreLogo);
+    const logoSource: "sheet" | "firestore" | "dummy" = sheetLogo ? "sheet" : firestoreLogo ? "firestore" : "dummy";
+    const logoUrl = sheetLogo ?? firestoreLogo ?? DUMMY_LOGO;
+
+    const colorSource: Record<string, any> = sheetLogo ? sheet : lead.data;
+    const pColor = hasLogo
+      ? (pickBrandColor([colorSource.primary, colorSource.secondary, colorSource.tertiary]) ?? FALLBACK_PRIMARY)
+      : DUMMY_PRIMARY;
+
+    // Keep the lead doc in sync with the logo that is actually used
+    const brandFields: Record<string, any> = {};
+    if (sheetLogo) {
+      brandFields.logoUrl = sheetLogo;
+      for (const k of ["primary", "secondary", "tertiary"]) {
+        if (!isEmpty(sheet[k])) brandFields[k] = sheet[k];
+      }
+    }
+
+    // Already generated -> return the existing site, unless force is true or its logo is out of date
+    let reuseSlug: string | null = null;
+    if (dbData.websiteSlug) {
       const existing = await getDoc(doc(db, "websites", dbData.websiteSlug));
       if (existing.exists()) {
-        return NextResponse.json({
-          success: true,
-          skipped: true,
-          alreadyExists: true,
-          slug: dbData.websiteSlug,
-          url: `${SITE_ORIGIN}/${dbData.websiteSlug}`
-        });
+        const currentLogo = existing.data()?.websiteOneData?.navbar?.logo?.src;
+        if (!force && currentLogo === logoUrl) {
+          return NextResponse.json({
+            success: true,
+            skipped: true,
+            alreadyExists: true,
+            slug: dbData.websiteSlug,
+            url: `${SITE_ORIGIN}/${dbData.websiteSlug}`
+          });
+        }
+        reuseSlug = String(dbData.websiteSlug); // regenerate the same site in place
       }
     }
 
@@ -235,12 +266,7 @@ export async function POST(req: Request) {
     const bgLight = "#ffffff";
     const bgOffWhite = "#faf3ec";
 
-    const hasLogo = isUsableLogo(dbData.logoUrl);
-    const logoUrl = hasLogo ? String(dbData.logoUrl).trim() : DUMMY_LOGO;
-
-    const pColor = hasLogo
-      ? (pickBrandColor([dbData.primary, dbData.secondary, dbData.tertiary]) ?? FALLBACK_PRIMARY)
-      : DUMMY_PRIMARY;
+    // (logoUrl, hasLogo and pColor are resolved in step 1b above)
 
     // Dark surface (stats banner, VS badge): brown from the dummy palette, otherwise the default dark
     const darkSurface = hasLogo ? darkText : DUMMY_SECONDARY;
@@ -255,8 +281,7 @@ export async function POST(req: Request) {
     const words = cleanName.split(/\s+/);
     const baseSlug = words.slice(0, 2).join("-") || "petcare";
 
-    // force = regenerate the lead's existing site in place, instead of creating "name-1"
-    const reuseSlug = force && dbData.websiteSlug ? String(dbData.websiteSlug) : null;
+    // Regenerating an existing site (force, or its logo changed) reuses its slug instead of creating "name-1"
     let finalSlug = reuseSlug ?? baseSlug;
     let count = 1;
 
@@ -598,6 +623,7 @@ export async function POST(req: Request) {
       leadDocRef,
       {
         ...filled, // repairs stub lead docs with the missing sheet fields
+        ...brandFields, // the sheet logo + colors that were actually used
         logoStatus: "approved", // auto-approved
         websiteSlug: finalSlug,
         websiteGeneratedAt: new Date().toISOString()
@@ -610,6 +636,8 @@ export async function POST(req: Request) {
       slug: finalSlug,
       url: `${SITE_ORIGIN}/${finalSlug}`,
       usedDummyLogo: !hasLogo,
+      logoSource, // "sheet" | "firestore" | "dummy"
+      logoUsed: logoUrl,
       primaryColor: pColor,
       realPhotosInjected: validDirectPhotos.length,
       realReviewsInjected: dbReviews.length,
