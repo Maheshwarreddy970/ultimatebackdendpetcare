@@ -3,7 +3,9 @@ import sharp from "sharp";
 /**
  * Decides which logo + brand color a website gets.
  *
- *   1. Look for a real LOGO, in this order:
+ *   0. A logo that /api/extract-logo already made (logoUrl + primary/secondary/tertiary on the
+ *      lead / sheet row, hosted on Cloudinary): used as-is.
+ *   1. Otherwise look for a real LOGO, in this order:
  *        Facebook profile picture -> Facebook cover photo -> Instagram profile picture
  *      "Logo" = the image has one consistent background color and flat artwork on it.
  *      The background is removed (transparent) and the logo is used as-is.
@@ -17,13 +19,13 @@ import sharp from "sharp";
 export type BrandResult = {
   logoSrc: string;
   kind: "logo" | "photo" | "dummy";
-  source: "facebook-profile" | "facebook-cover" | "instagram-profile" | null;
+  source: "extract-logo" | "facebook-profile" | "facebook-cover" | "instagram-profile" | null;
   primary: string;
   darkSurface: string | null; // null = keep the template's default dark color
 };
 
 type Rgb = [number, number, number];
-type Source = NonNullable<BrandResult["source"]>;
+type Source = Exclude<NonNullable<BrandResult["source"]>, "extract-logo">;
 
 // ---------------------------------------------------------------------------
 // Config
@@ -106,6 +108,17 @@ function pickBrandColor(candidates: Rgb[]): string | null {
   }
   return null;
 }
+
+function hexToRgb(value: unknown): Rgb | null {
+  const m = String(value ?? "").trim().replace(/^#/, "").match(/^([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (!m) return null;
+  const h = m[1].length === 3 ? m[1].split("").map((x) => x + x).join("") : m[1];
+  return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)) as Rgb;
+}
+
+// A logo URL / path / data URI that is usable as an <img src>
+const savedLogo = (v: unknown) =>
+  typeof v === "string" && /^(https?:\/\/|\/|data:image\/)/i.test(v.trim()) ? v.trim() : null;
 
 function asUrl(v: unknown): string | null {
   if (typeof v === "string") {
@@ -341,6 +354,15 @@ const palette = (primary: string | null) =>
     : { primary: DUMMY_PRIMARY, darkSurface: DUMMY_DARK as string | null };
 
 export async function resolveBrand(data: Record<string, any>): Promise<BrandResult> {
+  // 0) The logo /api/extract-logo already produced (hosted, background removed) + its colors
+  const saved = savedLogo(data.logoUrl);
+  if (saved) {
+    const colors = [data.primary, data.secondary, data.tertiary]
+      .map(hexToRgb)
+      .filter((c): c is Rgb => c !== null);
+    return { logoSrc: saved, kind: "logo", source: "extract-logo", ...palette(pickBrandColor(colors)) };
+  }
+
   const sources: { source: Source; url: string | null }[] = [
     { source: "facebook-profile", url: pickUrl(data, FIELDS.fbProfile) },
     { source: "facebook-cover", url: pickUrl(data, FIELDS.fbCover) },

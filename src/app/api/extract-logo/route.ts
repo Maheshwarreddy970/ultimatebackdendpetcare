@@ -145,16 +145,23 @@ export async function POST(req: Request) {
 
     // -----------------------------------------------------------------------
     // 3. Auto-approve + logo (profile pictures only, see lib/resolve-brand.ts)
-    //    FB profile -> FB cover -> IG profile: first real logo wins (background removed)
-    //    no logo anywhere -> profile photo with rounded corners
-    //    no picture at all -> /dummylogo.png + default palette
+    //    1. logo from /api/extract-logo (logoUrl + colors), if the lead has one
+    //    2. else FB profile -> FB cover -> IG profile: first real logo wins (background removed)
+    //       no logo anywhere -> profile photo with rounded corners
+    //    3. else /dummylogo.png + default palette
     // -----------------------------------------------------------------------
     const darkText = "#1e0c05";
     const mutedText = "#625b5b";
     const bgLight = "#ffffff";
     const bgOffWhite = "#faf3ec";
 
-    const brand = await resolveBrand(dbData);
+    // logoUrl / primary / secondary / tertiary sent by n8n (from the sheet row) win over Firestore when non-empty
+    const sent = Object.fromEntries(
+      ["logoUrl", "primary", "secondary", "tertiary"]
+        .filter((k) => typeof body[k] === "string" && body[k].trim() !== "")
+        .map((k) => [k, body[k].trim()])
+    );
+    const brand = await resolveBrand({ ...dbData, ...sent });
     const logoUrl = brand.logoSrc;
     const pColor = brand.primary;
     const darkSurface = brand.darkSurface ?? darkText;
