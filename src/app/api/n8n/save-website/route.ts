@@ -132,7 +132,17 @@ export async function POST(req: Request) {
     // -----------------------------------------------------------------------
     // 1. Make sure the lead exists (push it from the sheet row if not), skip ignored leads
     // -----------------------------------------------------------------------
-    const lead = await ensureLead(email, body.leadData);
+    // Sheet row from n8n (leadData) plus logo/colors sent at the top level
+    const sheet: Record<string, any> = {
+      ...(body.leadData && typeof body.leadData === "object" ? body.leadData : {}),
+      ...Object.fromEntries(
+        ["logoUrl", "primary", "secondary", "tertiary"]
+          .filter((k) => typeof body[k] === "string" && body[k].trim() !== "")
+          .map((k) => [k, body[k].trim()])
+      )
+    };
+
+    const lead = await ensureLead(email, sheet);
 
     if (lead.status === "ignored") {
       return NextResponse.json({
@@ -146,45 +156,26 @@ export async function POST(req: Request) {
 
     const docId = lead.docId;
     const leadDocRef = doc(db, "websites", docId);
-    const dbData = lead.data;
 
-    // Don't create duplicate sites if this lead was already processed
+    // Firestore wins, but fields it has empty (e.g. a stub doc from an earlier run) are filled from the sheet row
+    const dbData: Record<string, any> = { ...lead.data };
+    const filled: Record<string, any> = {};
+    const isEmpty = (v: unknown) =>
+      v === undefined || v === null || (typeof v === "string" && v.trim() === "");
+    for (const [k, v] of Object.entries(sheet)) {
+      if (isEmpty(dbData[k]) && !isEmpty(v)) {
+        dbData[k] = v;
+        filled[k] = v;
+      }
+    }
+
+    // Already generated -> return the existing site unless force is true
     if (dbData.websiteSlug && !force) {
       const existing = await getDoc(doc(db, "websites", dbData.websiteSlug));
       if (existing.exists()) {
         return NextResponse.json({
           success: true,
           skipped: true,
-          alreadyExists: true,
-          slug: dbData.websiteSlug,
-          url: `${SITE_ORIGIN}/${dbData.websiteSlug}`
-        });
-      }
-    }
-
-    if (!email) {
-      return NextResponse.json({ success: false, error: "Missing email" }, { status: 400 });
-    }
-    if (!aiData || typeof aiData !== "object") {
-      return NextResponse.json({ success: false, error: "Missing aiData" }, { status: 400 });
-    }
-
-
-    const leadDocSnap = await getDoc(leadDocRef);
-
-    if (!leadDocSnap.exists()) {
-      return NextResponse.json(
-        { success: false, status: "skip", reason: "Lead not found in database" },
-        { status: 404 }
-      );
-    }
-
-    // Don't create duplicate sites if this lead was already processed
-    if (dbData.websiteSlug && !force) {
-      const existing = await getDoc(doc(db, "websites", dbData.websiteSlug));
-      if (existing.exists()) {
-        return NextResponse.json({
-          success: true,
           alreadyExists: true,
           slug: dbData.websiteSlug,
           url: `${SITE_ORIGIN}/${dbData.websiteSlug}`
@@ -263,10 +254,13 @@ export async function POST(req: Request) {
     const cleanName = businessName.replace(/[^a-zA-Z0-9 ]/g, "").trim().toLowerCase();
     const words = cleanName.split(/\s+/);
     const baseSlug = words.slice(0, 2).join("-") || "petcare";
-    let finalSlug = baseSlug;
+
+    // force = regenerate the lead's existing site in place, instead of creating "name-1"
+    const reuseSlug = force && dbData.websiteSlug ? String(dbData.websiteSlug) : null;
+    let finalSlug = reuseSlug ?? baseSlug;
     let count = 1;
 
-    while (true) {
+    while (!reuseSlug) {
       const slugSnap = await getDoc(doc(db, "websites", finalSlug));
       if (!slugSnap.exists()) break;
       finalSlug = `${baseSlug}-${count}`;
@@ -603,6 +597,7 @@ export async function POST(req: Request) {
     await setDoc(
       leadDocRef,
       {
+        ...filled, // repairs stub lead docs with the missing sheet fields
         logoStatus: "approved", // auto-approved
         websiteSlug: finalSlug,
         websiteGeneratedAt: new Date().toISOString()
