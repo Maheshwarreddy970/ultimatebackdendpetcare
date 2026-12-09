@@ -45,7 +45,7 @@ async function runApify(actorId: string, input: Record<string, unknown>): Promis
   while (attempts < APIFY_TOKENS.length) {
     try {
       const apifyClient = new ApifyClient({ token: APIFY_TOKENS[currentApifyIndex] });
-      const run = await apifyClient.actor(actorId).call(input);
+      const run = await apifyClient.actor(actorId).call(input, { waitSecs: 120 });   // never wait longer than 2 minutes for one run
       const { items } = await apifyClient.dataset(run.defaultDatasetId).listItems();
       return { items: items ? items : [], error: '' };
     } catch (err: any) {
@@ -221,7 +221,6 @@ function ldImageUrl(v: any): string {
 //     (makeRounded) and used.
 // ---------------------------------------------------------
 
-const MAX_LOGO_COLORS = 5;        // ONLY used for weak website guesses (og:image / favicon / unmarked images). Never for Facebook / Instagram
 const MIN_COLOR_SHARE = 0.02;     // a color only counts if it covers >= 2% of the visible pixels
 const COLOR_MERGE_DISTANCE = 60;  // two shades closer than this (RGB distance) are the SAME color
 
@@ -238,6 +237,7 @@ const PROFILE_ROUNDNESS = 0.5;    // 0.5 = perfect circle. Use e.g. 0.2 for a ro
 
 // ---- output shape (never portrait / "mobile" shaped) ----
 const OUTPUT_MAX_SIDE = 1000;     // longest side in px
+const NORMALIZE_MAX_SIDE = 1100;  // working size while processing (the output is 1000 at most, so 1600 was wasted time)
 const OUTPUT_PADDING = 0.06;      // empty space around the logo (6% of its longest side)
 const OUTPUT_MAX_RATIO = 3;       // width:height is between 1:1 (square) and 3:1 (wide). Set to 1 to force a perfect square.
 
@@ -335,7 +335,7 @@ async function analyzeColors(buffer: Buffer): Promise<{ colorCount: number; bwSh
 // ---------------------------------------------------------
 async function trimSolidMargin(buffer: Buffer): Promise<Buffer> {
   try {
-    const trimmed = await sharp(buffer).trim({ threshold: 12 }).png().toBuffer();
+    const trimmed = await sharp(buffer).trim({ threshold: 12 }).png({ compressionLevel: 1 }).toBuffer();
     const meta = await sharp(trimmed).metadata();
     const w = meta.width ? meta.width : 0;
     const h = meta.height ? meta.height : 0;
@@ -372,7 +372,7 @@ async function trimAndPad(buffer: Buffer): Promise<Buffer | null> {
 
     const cw = maxX - minX + 1;
     const ch = maxY - minY + 1;
-    const content = await sharp(buffer).extract({ left: minX, top: minY, width: cw, height: ch }).png().toBuffer();
+    const content = await sharp(buffer).extract({ left: minX, top: minY, width: cw, height: ch }).png({ compressionLevel: 1 }).toBuffer();
 
     const pad = Math.round(Math.max(cw, ch) * OUTPUT_PADDING);
     let canvasW = cw + pad * 2;
@@ -387,12 +387,12 @@ async function trimAndPad(buffer: Buffer): Promise<Buffer | null> {
       create: { width: canvasW, height: canvasH, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },
     })
       .composite([{ input: content, left, top }])
-      .png()
+      .png({ compressionLevel: 1 })
       .toBuffer();
 
     return await sharp(canvas)
       .resize({ width: OUTPUT_MAX_SIDE, height: OUTPUT_MAX_SIDE, fit: 'inside', withoutEnlargement: true })
-      .png()
+      .png({ compressionLevel: 4 })
       .toBuffer();
   } catch {
     return null;
@@ -401,14 +401,25 @@ async function trimAndPad(buffer: Buffer): Promise<Buffer | null> {
 
 // ---------------------------------------------------------
 // DEFAULT / BLANK PICTURE DETECTOR  (Facebook + Instagram pictures only)
-// A page without a profile picture shows Facebook's grey "person" silhouette. That is NOT the business's logo and it
-// must never be uploaded: the lead then simply has no logo (empty url). It is recognised by its content: every visible
-// pixel is pale and colourless (white / light grey) - there is no ink at all. Real logos always have some dark or coloured
-// pixels. Do NOT use this on website images: a white-on-transparent logo is legitimate there.
+// A page without a profile picture shows Facebook's default "person" silhouette. That is NOT a picture of the business:
+// it is ignored (treated as "no picture"), never uploaded. Two kinds are recognised by CONTENT:
+//   1) PALE / BLANK: every visible pixel is pale and colourless (white / light grey), no ink at all.
+//   2) KNOWN DEFAULT PALETTES: the picture contains ONLY these two colours (+ the blends between them on anti-aliased
+//      edges, + white corners). Current Facebook default: #e2e5e9 (light) and #6f7276 (dark silhouette).
+//      Add another pair to PLACEHOLDER_PALETTES when Facebook / Instagram change their default.
+// Real logos always have other colours. Do NOT use this on website images: a white-on-transparent logo is legitimate there.
 // ---------------------------------------------------------
-const PLACEHOLDER_MIN_CHANNEL = 175;   // every channel of a "plain" pixel is at least this light (silhouette grey = 211)
-const PLACEHOLDER_MAX_SPREAD = 30;     // ...and the channels are nearly equal (no colour)
-const PLACEHOLDER_MIN_SHARE = 0.995;   // >= 99.5% plain pixels = no ink = placeholder / blank picture
+const PLACEHOLDER_MIN_CHANNEL = 175;   // pale rule: every channel at least this light
+const PLACEHOLDER_MAX_SPREAD = 30;     // ...and the channels nearly equal (no colour)
+const PLACEHOLDER_MIN_SHARE = 0.995;   // >= 99.5% plain pixels = no ink
+const PLACEHOLDER_PALETTES: { light: number[]; dark: number[] }[] = [
+  { light: [226, 229, 233], dark: [111, 114, 118] },   // #e2e5e9 + #6f7276
+];
+const PALETTE_COLOR_TOL = 26;          // a pixel this close to a palette colour IS that colour (JPEG noise)
+const PALETTE_BLEND_TOL = 16;          // ...or this close to the straight line between the two (anti-aliasing)
+const PALETTE_MIN_SHARE = 0.985;       // >= 98.5% of the pixels belong to the palette ("only these two colours, nothing extra")
+const PALETTE_MIN_EACH = 0.03;         // both colours must really be present (>= 3% each): a grey logo on white is not a default
+const PALETTE_MAX_WHITE = 0.35;        // white corners of the square around the round default picture
 
 async function isPlaceholderAvatar(buffer: Buffer): Promise<boolean> {
   try {
@@ -417,17 +428,54 @@ async function isPlaceholderAvatar(buffer: Buffer): Promise<boolean> {
       .ensureAlpha()
       .raw()
       .toBuffer();
+
     let visible = 0;
     let plain = 0;
+    const counts = PLACEHOLDER_PALETTES.map(() => ({ light: 0, dark: 0, white: 0, blend: 0 }));
+
     for (let i = 0; i < data.length; i += 4) {
       if (data[i + 3] < 128) continue;
       visible++;
-      const mn = Math.min(data[i], data[i + 1], data[i + 2]);
-      const mx = Math.max(data[i], data[i + 1], data[i + 2]);
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      const mn = Math.min(r, g, b);
+      const mx = Math.max(r, g, b);
       if (mn >= PLACEHOLDER_MIN_CHANNEL && mx - mn <= PLACEHOLDER_MAX_SPREAD) plain++;
+
+      for (let k = 0; k < PLACEHOLDER_PALETTES.length; k++) {
+        const L = PLACEHOLDER_PALETTES[k].light;
+        const D = PLACEHOLDER_PALETTES[k].dark;
+        const dl = Math.sqrt((r - L[0]) ** 2 + (g - L[1]) ** 2 + (b - L[2]) ** 2);
+        if (dl <= PALETTE_COLOR_TOL) { counts[k].light++; continue; }
+        const dd = Math.sqrt((r - D[0]) ** 2 + (g - D[1]) ** 2 + (b - D[2]) ** 2);
+        if (dd <= PALETTE_COLOR_TOL) { counts[k].dark++; continue; }
+        if (mn >= 245) { counts[k].white++; continue; }
+        // anti-aliased edge: distance of the pixel to the straight line light -> dark
+        const vx = D[0] - L[0], vy = D[1] - L[1], vz = D[2] - L[2];
+        const len2 = vx * vx + vy * vy + vz * vz;
+        let t = ((r - L[0]) * vx + (g - L[1]) * vy + (b - L[2]) * vz) / len2;
+        if (t < 0) t = 0;
+        if (t > 1) t = 1;
+        const ex = r - (L[0] + t * vx), ey = g - (L[1] + t * vy), ez = b - (L[2] + t * vz);
+        if (Math.sqrt(ex * ex + ey * ey + ez * ez) <= PALETTE_BLEND_TOL) counts[k].blend++;
+      }
     }
+
     if (visible === 0) return true;
-    return plain / visible >= PLACEHOLDER_MIN_SHARE;
+    if (plain / visible >= PLACEHOLDER_MIN_SHARE) return true;
+
+    for (let k = 0; k < counts.length; k++) {
+      const c = counts[k];
+      const covered = (c.light + c.dark + c.white + c.blend) / visible;
+      if (
+        covered >= PALETTE_MIN_SHARE &&
+        c.light / visible >= PALETTE_MIN_EACH &&
+        c.dark / visible >= PALETTE_MIN_EACH &&
+        c.white / visible <= PALETTE_MAX_WHITE
+      ) return true;
+    }
+    return false;
   } catch {
     return false;   // cannot decode: let the normal pipeline decide
   }
@@ -456,7 +504,7 @@ async function makeRounded(normalized: Buffer): Promise<Buffer | null> {
       .resize({ width: side, height: side, fit: 'cover', position: 'centre' })
       .ensureAlpha()
       .composite([{ input: mask, blend: 'dest-in' }])
-      .png()
+      .png({ compressionLevel: 4 })
       .toBuffer();
   } catch {
     return null;
@@ -510,7 +558,7 @@ async function downloadImage(url: string, referer: string): Promise<Buffer | nul
         'Referer': referer,
         'Accept': 'image/avif,image/webp,image/png,image/svg+xml,image/*,*/*;q=0.8',
       },
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(7000),
     });
     if (!res.ok) return null;
     const ab = await res.arrayBuffer();
@@ -522,7 +570,7 @@ async function downloadImage(url: string, referer: string): Promise<Buffer | nul
 }
 
 // Rejects tiny icons / absurd aspect ratios using the REAL decoded size (not the HTML width attribute),
-// then converts anything (jpg/webp/avif/svg/gif) to a clean PNG capped at 1600px for the background + color steps.
+// then converts anything (jpg/webp/avif/svg/gif) to a clean PNG capped at NORMALIZE_MAX_SIDE for the background + color steps.
 async function normalizeLogoBuffer(buffer: Buffer, minShortSide: number, minLongSide: number = 120): Promise<Buffer | null> {
   try {
     const meta = await sharp(buffer, { density: 300 }).metadata();
@@ -538,8 +586,8 @@ async function normalizeLogoBuffer(buffer: Buffer, minShortSide: number, minLong
 
     return await sharp(buffer, { density: 300 })
       .rotate()
-      .resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true })
-      .png()
+      .resize({ width: NORMALIZE_MAX_SIDE, height: NORMALIZE_MAX_SIDE, fit: 'inside', withoutEnlargement: true })
+      .png({ compressionLevel: 1 })
       .toBuffer();
   } catch {
     return null;
@@ -800,7 +848,7 @@ async function extractLogoCandidates(websiteUrl: string, domain: string): Promis
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
         'Accept': 'text/html,application/xhtml+xml',
       },
-      signal: AbortSignal.timeout(10000)
+      signal: AbortSignal.timeout(8000)
     });
 
     if (!response.ok) return dead(`HTTP ${response.status}`);
@@ -1136,22 +1184,26 @@ function isBadColors(p: string | null, s: string | null, t: string | null): bool
 // ---------------------------------------------------------
 // MAIN API ENDPOINT
 //
-// STAGE A - confident answers, no model needed (first match wins):
+// RULE: a lead only gets an EMPTY logo when there is no usable picture anywhere:
+//       no website image AND no Facebook profile / cover picture (a default silhouette does not count as a picture).
+//
+// STAGE A - confident answers (first match wins):
 //   1) Website image the page itself marks as the logo (alt / class / id / src / JSON-LD says "logo")
-//   2) Facebook profile picture that is a logo on a solid background (background removed)
-//   3) Facebook cover photo, same test      4) Instagram profile picture, same test
+//   2) Facebook profile picture, then Facebook cover photo, when the border is ONE colour -> background removed
+//   3) Instagram profile picture (only when Facebook gave no picture at all), same test
+// STAGE B - optional vision model (lib/logoJudge.ts, needs ANTHROPIC_API_KEY): looks at the candidates and picks the logo.
+// STAGE C - nothing above matched, so USE WHAT THERE IS (never skip a picture):
+//   Facebook profile (rounded) -> Facebook cover (rounded) -> Instagram profile (rounded)
+//   -> black & white website logo -> best website image (app icon, favicon, header image, og:image ...)
 //
-// STAGE B - the rules are NOT confident (profile is a photo / badge, website logo has no marker, black & white logo...):
-//   the candidate images are shown to a vision model (lib/logoJudge.ts) which says which one is the logo, or that none is.
-//   Needs ANTHROPIC_API_KEY. Without it, or when the call fails, stage C runs exactly as before.
-//
-// STAGE C - last resorts, in this order:
-//   Facebook profile as a ROUND picture -> Instagram profile as a ROUND picture -> black & white website logo
-//   -> a weak website guess (skipped when the judge looked and said none of them is a logo)
-//
-// A default / blank placeholder picture (Facebook's grey silhouette) counts as NO picture. Nothing found = empty logoUrl.
+// "Rounded" = PROFILE_ROUNDNESS (circle by default; set 0.2 for rounded corners).
+// SPEED: the Facebook scrape (slowest step, an Apify run) starts at the same moment as the website step.
 // ---------------------------------------------------------
+const PREFETCH_FACEBOOK = true;   // true = start the Facebook Apify run in parallel with the website step (fast, but the run is paid
+                                  // even when the website already has a clear logo). false = only scrape Facebook when needed.
+
 type PoolItem = { label: string; source: string; kind: 'website' | 'avatar' | 'cover'; raw: Buffer; cand?: LogoCandidate };
+type FbImages = { profile: Buffer | null; cover: Buffer | null };
 
 function describeCandidate(c: LogoCandidate): string {
   const r = c.reasons.join(' ');
@@ -1161,6 +1213,29 @@ function describeCandidate(c: LogoCandidate): string {
   if (r.includes('icon +12')) return 'website favicon';
   if (r.includes('inside header/nav')) return 'image in the website header';
   return 'image on the website';
+}
+
+// last-resort order for website images: the brand icons first (apple-touch-icon, favicon), then everything else by score
+function lastResortOrder(list: LogoCandidate[]): LogoCandidate[] {
+  const rank = (c: LogoCandidate) => {
+    const r = c.reasons.join(' ');
+    if (r.includes('apple-touch-icon')) return 0;
+    if (r.includes('icon +12')) return 1;
+    return 2;
+  };
+  return list.slice().sort((a, b) => rank(a) - rank(b) || b.score - a.score);
+}
+
+// width : height of an image
+async function aspectOf(buf: Buffer): Promise<number> {
+  try {
+    const m = await sharp(buf).metadata();
+    const w = m.width ? m.width : 0;
+    const h = m.height ? m.height : 0;
+    return h === 0 ? 0 : w / h;
+  } catch {
+    return 0;
+  }
 }
 
 export async function POST(req: Request) {
@@ -1192,7 +1267,7 @@ export async function POST(req: Request) {
       console.log(`[logo] ${msg}`);
     };
 
-    // Facebook / Instagram show a grey silhouette when there is no picture. That is "no logo", never a logo.
+    // Facebook / Instagram show a grey silhouette when there is no picture. That is "no picture", never a logo.
     const dropPlaceholder = async (buf: Buffer | null, label: string): Promise<Buffer | null> => {
       if (!buf) return null;
       if (await isPlaceholderAvatar(buf)) {
@@ -1218,10 +1293,25 @@ export async function POST(req: Request) {
     };
 
     // ------------------------------------------------------------------
+    // FACEBOOK scrape: started NOW so it runs while the website is being analysed
+    // ------------------------------------------------------------------
+    const hasFb = typeof fbUrl === 'string' && fbUrl.trim() !== '';
+    let fbPromise = null as Promise<FbImages> | null;
+    const getFacebook = (): Promise<FbImages> => {
+      if (fbPromise === null) {
+        fbPromise = hasFb
+          ? scrapeFacebookImages(String(fbUrl), note).catch(() => ({ profile: null, cover: null }))
+          : Promise.resolve({ profile: null, cover: null });
+      }
+      return fbPromise;
+    };
+    if (PREFETCH_FACEBOOK && hasFb) getFacebook();
+
+    // ------------------------------------------------------------------
     // STAGE A1. WEBSITE (only an image the page marks as the logo)
     // ------------------------------------------------------------------
     let siteIsSquare = false;
-    let siteGuesses: LogoCandidate[] = [];                                         // not marked as a logo: only judged / last resort
+    let siteGuesses: LogoCandidate[] = [];                                         // not marked as a logo: judged / last resort
     let siteBw: { cand: LogoCandidate; logo: PreparedLogo; raw: Buffer }[] = [];   // marked logos that are black & white
     let sitePageUrl = '';
 
@@ -1250,11 +1340,13 @@ export async function POST(req: Request) {
             if (siteIsSquare) note('website: Square Online site (og:image ignored, logos with fewer than 3 colors skipped)');
             if (marked.length === 0) note('website: no image is marked as the logo -> trying Facebook / Instagram first');
 
+            // download all marked candidates at the same time, then judge them in score order
             const toTry = marked.slice(0, MAX_CANDIDATES_TO_TRY);
+            const raws = await Promise.all(toTry.map((c) => downloadImage(c.url, site.pageUrl)));
             for (let i = 0; i < toTry.length; i++) {
               const cand = toTry[i];
               const label = `website logo ${i + 1}`;
-              const raw = await downloadImage(cand.url, site.pageUrl);
+              const raw = raws[i];
               if (!raw) {
                 note(`${label}: download failed`);
                 continue;
@@ -1293,41 +1385,43 @@ export async function POST(req: Request) {
     }
 
     // ------------------------------------------------------------------
-    // STAGE A2 + A3. FACEBOOK: profile picture, then cover photo
+    // STAGE A2. FACEBOOK: border all one colour -> background removed. Profile first, then cover.
     // ------------------------------------------------------------------
     let fbProfile: Buffer | null = null;
     let fbCover: Buffer | null = null;
 
-    if (!found && typeof fbUrl === 'string' && fbUrl.trim() !== '') {
-      const fb = await scrapeFacebookImages(fbUrl, note);
+    if (!found && hasFb) {
+      const fb = await getFacebook();
       fbProfile = await dropPlaceholder(fb.profile, 'facebook profile');
       fbCover = await dropPlaceholder(fb.cover, 'facebook cover');
+      if (!fbProfile && !fbCover) note('facebook: no usable profile or cover picture');
 
       if (fbProfile) {
         const prep = await prepareLogo(fbProfile, 40, 40);
         if (prep.ok && prep.logo.type !== 'kept') {
           found = await upload(prep.logo, 'facebook', '', []);
         } else {
-          note(`facebook profile: no solid background to remove (${prep.ok ? prep.logo.why : prep.reason})`);
+          note(`facebook profile: border is not one colour (${prep.ok ? prep.logo.why : prep.reason}) -> round picture if nothing better`);
         }
       }
 
       if (!found && fbCover) {
         const prep = await prepareLogo(fbCover, 100);
-        if (prep.ok && prep.logo.type !== 'kept') {
+        // a cover is only a logo when it is compact; wide banners are promo graphics
+        if (prep.ok && prep.logo.type !== 'kept' && (await aspectOf(prep.logo.buffer)) <= 2.5) {
           found = await upload(prep.logo, 'facebook_cover', '', []);
         } else {
-          note(`facebook cover: not a logo on a solid background (${prep.ok ? prep.logo.why : prep.reason})`);
+          note(`facebook cover: not a logo (${prep.ok ? prep.logo.why || 'wide banner' : prep.reason})`);
         }
       }
     }
 
     // ------------------------------------------------------------------
-    // STAGE A4. INSTAGRAM profile picture
+    // STAGE A3. INSTAGRAM profile picture - only when Facebook gave no picture at all
     // ------------------------------------------------------------------
     let igBuffer: Buffer | null = null;
 
-    if (!found && typeof igUrl === 'string' && igUrl.trim() !== '') {
+    if (!found && !fbProfile && !fbCover && typeof igUrl === 'string' && igUrl.trim() !== '') {
       const igRaw = await scrapeInstagramPic(igUrl);
       igBuffer = await dropPlaceholder(igRaw, 'instagram profile');
       if (!igRaw) {
@@ -1337,15 +1431,15 @@ export async function POST(req: Request) {
         if (prep.ok && prep.logo.type !== 'kept') {
           found = await upload(prep.logo, 'instagram', '', []);
         } else {
-          note(`instagram profile: no solid background to remove (${prep.ok ? prep.logo.why : prep.reason})`);
+          note(`instagram profile: border is not one colour (${prep.ok ? prep.logo.why : prep.reason}) -> round picture if nothing better`);
         }
       }
     }
 
     // ------------------------------------------------------------------
-    // STAGE B. THE LOGO JUDGE: nothing was a confident logo, so let a vision model LOOK at the candidates
+    // STAGE B. THE LOGO JUDGE (optional): nothing was a confident logo, so a vision model LOOKS at the candidates
     // ------------------------------------------------------------------
-    let judgeSaidNone = false;
+    const judgedPlaceholderUrls: string[] = [];
 
     if (!found && logoJudgeEnabled()) {
       const pool: PoolItem[] = [];
@@ -1376,10 +1470,11 @@ export async function POST(req: Request) {
             const item = pool[v.n - 1];
             if (!item) continue;
             note(`logo judge: image ${v.n} (${item.label}) = ${v.type}${v.reason !== '' ? ` - ${v.reason}` : ''}`);
-            if (v.type === 'placeholder') {                       // a default avatar the pixel rule did not recognise
+            if (v.type === 'placeholder') {                       // a default picture the pixel rule did not recognise
               if (item.raw === fbProfile) fbProfile = null;
               if (item.raw === igBuffer) igBuffer = null;
               if (item.raw === fbCover) fbCover = null;
+              if (item.cand) judgedPlaceholderUrls.push(item.cand.url);
             }
           }
 
@@ -1391,8 +1486,8 @@ export async function POST(req: Request) {
             let logo: PreparedLogo | null = null;
             if (prep.ok) {
               logo = prep.logo;
-              // a profile picture that is a logo but has no removable background (badge on a colour): round it, never a square
-              if (chosen.kind === 'avatar' && logo.type === 'kept') logo = await roundedAvatar(chosen.raw);
+              // a picture that is a logo but whose border is not one colour: round it, never a square
+              if (chosen.kind !== 'website' && logo.type === 'kept') logo = await roundedAvatar(chosen.raw);
             }
             if (logo) {
               found = await upload(logo, `${chosen.source}_ai`, chosen.cand ? chosen.cand.url : '', chosen.cand ? chosen.cand.reasons : []);
@@ -1400,19 +1495,23 @@ export async function POST(req: Request) {
               note('logo judge: the chosen image could not be processed');
             }
           } else {
-            judgeSaidNone = true;
-            note('logo judge: none of the candidates is a logo');
+            note('logo judge: none of the candidates is a clear logo -> using the best picture there is');
           }
         }
       }
     }
 
     // ------------------------------------------------------------------
-    // STAGE C. LAST RESORTS
+    // STAGE C. NOTHING MATCHED: USE WHAT THERE IS. A picture is never skipped.
     // ------------------------------------------------------------------
     if (!found && fbProfile) {
       const rounded = await roundedAvatar(fbProfile);
       if (rounded) found = await upload(rounded, 'facebook_rounded', '', []);
+    }
+
+    if (!found && fbCover) {
+      const rounded = await roundedAvatar(fbCover);
+      if (rounded) found = await upload(rounded, 'facebook_cover_rounded', '', []);
     }
 
     if (!found && igBuffer) {
@@ -1420,35 +1519,30 @@ export async function POST(req: Request) {
       if (rounded) found = await upload(rounded, 'instagram_rounded', '', []);
     }
 
-    if (!found && !judgeSaidNone && KEEP_BW_LOGO_AS_LAST_RESORT && siteBw.length > 0) {
-      const best = siteBw[0];
-      note('no Facebook / Instagram picture -> using the black & white website logo after all');
-      found = await upload(best.logo, 'website_bw', best.cand.url, best.cand.reasons);
-    }
+    if (!found) {
+      // website: black & white logos first, then app icon / favicon, then the other images by score
+      const order: { cand: LogoCandidate; raw: Buffer | null; source: string }[] = [];
+      for (let i = 0; i < siteBw.length; i++) order.push({ cand: siteBw[i].cand, raw: siteBw[i].raw, source: 'website_bw' });
+      const rest = lastResortOrder(siteGuesses.filter((c) => !judgedPlaceholderUrls.includes(c.url))).slice(0, MAX_CANDIDATES_TO_TRY);
+      const restRaw = await Promise.all(rest.map((c) => downloadImage(c.url, sitePageUrl)));
+      for (let i = 0; i < rest.length; i++) order.push({ cand: rest[i], raw: restRaw[i], source: 'website_guess' });
 
-    if (!found && !judgeSaidNone && siteGuesses.length > 0) {
-      const guesses = siteGuesses.slice(0, MAX_CANDIDATES_TO_TRY);
-      for (let i = 0; i < guesses.length; i++) {
-        const cand = guesses[i];
-        const raw = await downloadImage(cand.url, sitePageUrl);
-        if (!raw) continue;
-        const prep = await prepareLogo(raw, cand.minShortSide);
+      for (let i = 0; i < order.length; i++) {
+        const item = order[i];
+        if (!item.raw) continue;
+        const prep = await prepareLogo(item.raw, 40, 60);
         if (!prep.ok) continue;
-        // a guess must look like a real logo: clean transparent / solid-background graphic with few colours
-        if (prep.logo.type === 'kept') continue;
-        if (prep.logo.colorCount > MAX_LOGO_COLORS) continue;
-        if (siteIsSquare && prep.logo.colorCount < SQUARE_SITE_MIN_COLORS) continue;
-        const up = await upload(prep.logo, 'website_guess', cand.url, cand.reasons);
+        const up = await upload(prep.logo, item.source, item.cand.url, item.cand.reasons);
         if (isBadColors(up.cData.colors.primary, up.cData.colors.secondary, up.cData.colors.tertiary)) continue;
         found = up;
-        note('weak website guess used as the very last resort');
+        note(`no Facebook / Instagram picture -> best website image used (${describeCandidate(item.cand)})`);
         break;
       }
     }
 
-    // NO MORE TEXT LOGO GENERATION! Just skip if nothing is found.
+    // The ONLY empty case: no website image and no Facebook / Instagram picture (or only default silhouettes).
     if (!found) {
-      note('nothing usable found -> empty logo url');
+      note('no website image and no real Facebook / Instagram picture -> empty logo url');
       return NextResponse.json({
         success: true,
         sourceUsed: 'none',
@@ -1467,8 +1561,8 @@ export async function POST(req: Request) {
 
     return NextResponse.json({
       success: true,
-      // website | website_bw | website_guess | facebook | facebook_cover | facebook_rounded | instagram | instagram_rounded
-      // | website_ai | facebook_ai | facebook_cover_ai | instagram_ai   (chosen by the logo judge)
+      // website | website_bw | website_guess | facebook | facebook_cover | facebook_rounded | facebook_cover_rounded
+      // | instagram | instagram_rounded | website_ai | facebook_ai | facebook_cover_ai | instagram_ai (chosen by the logo judge)
       sourceUsed: found.source,
       processingResult: found.type,                              // transparent | bg_removed | kept | rounded
       logoUrl: optimizedDeliveryUrl(found.cData.url),            // AVIF/WebP auto-optimized

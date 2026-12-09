@@ -11,6 +11,7 @@ import sharp from 'sharp';
 //     so an orange edge stays orange and a black outline stays black. No white fringe, no dark halo.
 //   * Thin frame lines on the very edge of a picture (a 1px black line down the side of a Facebook profile photo) are
 //     cropped first, so they can no longer break the "is the border one colour?" test.
+//   * ANY solid border colour is removed (white, black, cream, a brand colour): if the whole border is one colour, it is background.
 //   * A photo is NOT cut out: the edge between background and subject must be sharp and high contrast (logo ink),
 //     otherwise the image is returned untouched ("kept") and the caller can make it round instead.
 // =====================================================================================================================
@@ -21,7 +22,7 @@ export type BgRemoval =
   | { status: 'kept'; buffer: Buffer; reason: string };                                 // left untouched (reason says why)
 
 export type RemoveOptions = {
-  // force = skip the "is the border one colour / are the corners the same / light or dark only" gates. Used by the manual
+  // force = skip the "is the border one colour / are the corners the same" gates. Used by the manual
   // button, where a person already decided "remove the background of THIS image". The sharp-edge test (logo vs photo)
   // always applies: a cut-out of a photo would be garbage, so the button reports an error instead.
   force?: boolean;
@@ -163,7 +164,7 @@ export async function removeSolidBackground(input: Buffer, opts: RemoveOptions =
       if (cw > 60 && ch > 60) {
         working = await sharp(input)
           .extract({ left: inset.left, top: inset.top, width: cw, height: ch })
-          .png()
+          .png({ compressionLevel: 1 })
           .toBuffer();
         decoded = await sharp(working).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
         data = decoded.data;
@@ -228,11 +229,6 @@ export async function removeSolidBackground(input: Buffer, opts: RemoveOptions =
         if (dr * dr + dg * dg + db * db <= tol2) cornersOk++;
       }
       if (cornersOk < 3) return keep('corners are not the border colour');
-
-      // only light or dark backgrounds are removed. A mid-tone brand colour is part of the design (badge logo)
-      const isLight = Math.min(bg.r, bg.g, bg.b) >= 190;
-      const isDark = Math.max(bg.r, bg.g, bg.b) <= 60;
-      if (!isLight && !isDark) return keep('mid-tone background colour (badge logo)');
     }
 
     // 4. distance of every pixel to the background colour
@@ -397,7 +393,7 @@ export async function removeSolidBackground(input: Buffer, opts: RemoveOptions =
       }
     }
 
-    const cleaned = await sharp(out, { raw: { width: w, height: h, channels: 4 } }).png().toBuffer();
+    const cleaned = await sharp(out, { raw: { width: w, height: h, channels: 4 } }).png({ compressionLevel: 1 }).toBuffer();
     return { status: 'removed', buffer: cleaned, removedShare, edgeStrength };
   } catch (err: any) {
     return { status: 'kept', buffer: input, reason: `error: ${err && err.message ? err.message : 'unknown'}` };
