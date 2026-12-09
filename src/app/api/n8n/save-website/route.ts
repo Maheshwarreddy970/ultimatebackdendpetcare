@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/firebase';
 import { doc, setDoc, getDoc } from 'firebase/firestore';
+import { ensureLead } from '@/lib/ensure-lead';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -99,8 +100,8 @@ function isUsableLogo(value: unknown): value is string {
 // ---------------------------------------------------------------------------
 export async function POST(req: Request) {
   try {
+    const body = (await req.json()) ?? {};
     const {
-      email,
       aiData,
       realPhotos = [],
       realReviews = [],
@@ -108,7 +109,58 @@ export async function POST(req: Request) {
       lat,
       lng,
       force = false // pass force: true to regenerate even if the lead already has a website
-    } = await req.json();
+    } = body;
+
+    const email = [
+      body.email, body.FinalEmail, body.finalEmail, body.Email,
+      body.leadData?.FinalEmail, body.leadData?.Email
+    ].find((v) => typeof v === "string" && v.includes("@"));
+
+    if (!email) {
+      return NextResponse.json(
+        { success: false, error: "Missing email", receivedKeys: Object.keys(body) },
+        { status: 400 }
+      );
+    }
+    if (!aiData || typeof aiData !== "object") {
+      return NextResponse.json(
+        { success: false, error: "Missing aiData", receivedKeys: Object.keys(body) },
+        { status: 400 }
+      );
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. Make sure the lead exists (push it from the sheet row if not), skip ignored leads
+    // -----------------------------------------------------------------------
+    const lead = await ensureLead(email, body.leadData);
+
+    if (lead.status === "ignored") {
+      return NextResponse.json({
+        success: true,
+        skipped: true,
+        status: "ignored",
+        reason: "Email is on the ignore list",
+        email: lead.docId
+      });
+    }
+
+    const docId = lead.docId;
+    const leadDocRef = doc(db, "websites", docId);
+    const dbData = lead.data;
+
+    // Don't create duplicate sites if this lead was already processed
+    if (dbData.websiteSlug && !force) {
+      const existing = await getDoc(doc(db, "websites", dbData.websiteSlug));
+      if (existing.exists()) {
+        return NextResponse.json({
+          success: true,
+          skipped: true,
+          alreadyExists: true,
+          slug: dbData.websiteSlug,
+          url: `${SITE_ORIGIN}/${dbData.websiteSlug}`
+        });
+      }
+    }
 
     if (!email) {
       return NextResponse.json({ success: false, error: "Missing email" }, { status: 400 });
@@ -117,11 +169,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ success: false, error: "Missing aiData" }, { status: 400 });
     }
 
-    // -----------------------------------------------------------------------
-    // 1. Load the lead (replaces the old /check-lead call)
-    // -----------------------------------------------------------------------
-    const docId = String(email).toLowerCase().trim();
-    const leadDocRef = doc(db, "websites", docId);
+
     const leadDocSnap = await getDoc(leadDocRef);
 
     if (!leadDocSnap.exists()) {
@@ -130,8 +178,6 @@ export async function POST(req: Request) {
         { status: 404 }
       );
     }
-
-    const dbData = leadDocSnap.data();
 
     // Don't create duplicate sites if this lead was already processed
     if (dbData.websiteSlug && !force) {
