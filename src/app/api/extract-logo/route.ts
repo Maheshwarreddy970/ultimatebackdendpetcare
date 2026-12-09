@@ -399,6 +399,40 @@ async function trimAndPad(buffer: Buffer): Promise<Buffer | null> {
 }
 
 // ---------------------------------------------------------
+// DEFAULT / BLANK PICTURE DETECTOR  (Facebook + Instagram pictures only)
+// A page without a profile picture shows Facebook's grey "person" silhouette. That is NOT the business's logo and it
+// must never be uploaded: the lead then simply has no logo (empty url). It is recognised by its content: every visible
+// pixel is pale and colourless (white / light grey) - there is no ink at all. Real logos always have some dark or coloured
+// pixels. Do NOT use this on website images: a white-on-transparent logo is legitimate there.
+// ---------------------------------------------------------
+const PLACEHOLDER_MIN_CHANNEL = 175;   // every channel of a "plain" pixel is at least this light (silhouette grey = 211)
+const PLACEHOLDER_MAX_SPREAD = 30;     // ...and the channels are nearly equal (no colour)
+const PLACEHOLDER_MIN_SHARE = 0.995;   // >= 99.5% plain pixels = no ink = placeholder / blank picture
+
+async function isPlaceholderAvatar(buffer: Buffer): Promise<boolean> {
+  try {
+    const data = await sharp(buffer)
+      .resize({ width: 512, height: 512, fit: 'inside', withoutEnlargement: true })
+      .ensureAlpha()
+      .raw()
+      .toBuffer();
+    let visible = 0;
+    let plain = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < 128) continue;
+      visible++;
+      const mn = Math.min(data[i], data[i + 1], data[i + 2]);
+      const mx = Math.max(data[i], data[i + 1], data[i + 2]);
+      if (mn >= PLACEHOLDER_MIN_CHANNEL && mx - mn <= PLACEHOLDER_MAX_SPREAD) plain++;
+    }
+    if (visible === 0) return true;
+    return plain / visible >= PLACEHOLDER_MIN_SHARE;
+  } catch {
+    return false;   // cannot decode: let the normal pipeline decide
+  }
+}
+
+// ---------------------------------------------------------
 // ROUND AVATAR
 // A Facebook / Instagram picture that is NOT a logo (a photo of a dog, a person, a shop front...) is not thrown away:
 // it is center-cropped to a square and the corners are cut away (circle), like the avatar on the platform itself.
@@ -1115,6 +1149,7 @@ function isBadColors(p: string | null, s: string | null, t: string | null): bool
 //      -> the black & white website logo -> a weak website guess (og:image / favicon / unmarked image)
 //
 // The Facebook profile picture is never rejected because of its colours and never replaced by a post photo.
+// A default / blank placeholder picture (Facebook's grey silhouette) counts as NO picture: the lead gets an empty logo url.
 // ---------------------------------------------------------
 export async function POST(req: Request) {
   try {
@@ -1139,6 +1174,16 @@ export async function POST(req: Request) {
     const note = (msg: string) => {
       notes.push(msg);
       console.log(`[logo] ${msg}`);
+    };
+
+    // Facebook / Instagram show a grey silhouette when there is no picture. That is "no logo", never a logo.
+    const dropPlaceholder = async (buf: Buffer | null, label: string): Promise<Buffer | null> => {
+      if (!buf) return null;
+      if (await isPlaceholderAvatar(buf)) {
+        note(`${label}: default / blank placeholder picture (no real picture set) -> ignored`);
+        return null;
+      }
+      return buf;
     };
 
     type Found = {
@@ -1238,10 +1283,11 @@ export async function POST(req: Request) {
 
     if (!found && typeof fbUrl === 'string' && fbUrl.trim() !== '') {
       const fb = await scrapeFacebookImages(fbUrl, note);
-      fbProfile = fb.profile;
+      fbProfile = await dropPlaceholder(fb.profile, 'facebook profile');
+      const fbCover = await dropPlaceholder(fb.cover, 'facebook cover');
 
-      if (fb.profile) {
-        const prep = await prepareLogo(fb.profile, 40, 40);
+      if (fbProfile) {
+        const prep = await prepareLogo(fbProfile, 40, 40);
         if (prep.ok && prep.logo.type !== 'kept') {
           found = await upload(prep.logo, 'facebook', '', []);
         } else {
@@ -1249,8 +1295,8 @@ export async function POST(req: Request) {
         }
       }
 
-      if (!found && fb.cover) {
-        const prep = await prepareLogo(fb.cover, 100);
+      if (!found && fbCover) {
+        const prep = await prepareLogo(fbCover, 100);
         if (prep.ok && prep.logo.type !== 'kept') {
           found = await upload(prep.logo, 'facebook_cover', '', []);
         } else {
@@ -1265,10 +1311,11 @@ export async function POST(req: Request) {
     let igBuffer: Buffer | null = null;
 
     if (!found && typeof igUrl === 'string' && igUrl.trim() !== '') {
-      igBuffer = await scrapeInstagramPic(igUrl);
-      if (!igBuffer) {
+      const igRaw = await scrapeInstagramPic(igUrl);
+      igBuffer = await dropPlaceholder(igRaw, 'instagram profile');
+      if (!igRaw) {
         note('instagram: no profile picture');
-      } else {
+      } else if (igBuffer) {
         const prep = await prepareLogo(igBuffer, 40, 40);
         if (prep.ok && prep.logo.type !== 'kept') {
           found = await upload(prep.logo, 'instagram', '', []);
